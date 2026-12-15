@@ -1,0 +1,24 @@
+import { createRequire } from 'node:module';
+const { chromium } = createRequire(process.env.PW_ROOT + '/')('playwright');
+import { spawn } from 'node:child_process';
+const [sample] = process.argv.slice(2);
+const srv = spawn('npx', ['vite', 'preview', '--bypass-lock', '--port', '4186', '--strictPort'], { stdio: 'ignore' });
+await new Promise((r) => setTimeout(r, 5000));
+const b = await chromium.launch();
+const p = await b.newPage({ viewport: { width: 1300, height: 900 } });
+p.on('console', (m) => { if (m.text().startsWith('FIT')) console.log(m.text()); }); p.on('pageerror', (e) => console.log('[pageerror]', e.message));
+await p.goto('http://localhost:4186/');
+await p.setInputFiles('#file-pdf', sample);
+await p.waitForSelector('.txt'); await p.waitForTimeout(1500);
+const info = () => p.evaluate(() => window.__S.pages[0].texts.map((t) => ({ str: t.str, raw: t.orig.strRaw, tr: t.tr, otr: t.orig.tr, w: Math.round(t.orig.w) })));
+console.log('A', JSON.stringify(await info()));
+// edit: sisipkan " THE" setelah PRAISE
+const n = p.locator('.txt').first();
+await n.dblclick(); await p.keyboard.press('Home'); for (let i = 0; i < 6; i++) await p.keyboard.press('ArrowRight'); await p.keyboard.type(' THE'); await p.keyboard.press('Escape');
+await p.waitForTimeout(300);
+console.log('B', JSON.stringify(await info()));
+await p.click('#btn-check'); await p.waitForTimeout(900);
+console.log('C', JSON.stringify(await p.evaluate(() => (window.__S.report || []).map((r) => ({ s: r.str, lv: r.level, sim: r.sim, notes: r.notes.map((x) => x.text) })))));
+const buf = await p.evaluate(async () => Array.from((await window.__save()).bytes));
+(await import('node:fs')).writeFileSync(process.argv[3], Buffer.from(buf));
+await b.close(); srv.kill();

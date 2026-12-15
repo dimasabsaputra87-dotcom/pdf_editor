@@ -44,7 +44,7 @@ export async function buildComparisonImage({ pdfPage, t, family }) {
   const px = o.fs * SCALE;
   const panels = [
     { label: 'ASLI (dari PDF)', c: crop },
-    { label: 'FONT YANG DIPAKAI SEKARANG, teks yang sama dengan aslinya', c: renderText(o.str, family, px, t.origColor || t.color, t.bg) },
+    { label: 'FONT YANG DIPAKAI SEKARANG, teks yang sama dengan aslinya', c: renderText(o.str, family, px, t.origColor || t.color, t.bg, 0, o.tr || 0) },
   ];
   if (t.str !== o.str) panels.push({ label: 'HASIL EDIT (ukuran sekarang)', c: renderText(t.str, family, t.fs * SCALE, t.color, t.bg, t.lh ? t.lh * SCALE : 0, t.tr || 0) });
 
@@ -85,6 +85,7 @@ export function buildPrompt(row, t) {
     `Teks: "${clip(o.str)}"`,
     `Font asli di PDF: ${o.font.realName} (${o.font.type || 'tipe tidak diketahui'}, ${o.font.embedded ? 'ter-embed' : 'tidak ter-embed'}), ukuran ${Math.round(o.fs * 10) / 10} pt`,
     `Font yang saya pakai sekarang: ${row.using}, ukuran ${Math.round(t.fs * 10) / 10} pt`,
+    ...(o.tr ? [`Teks asli ber-jarak huruf (tracking) ≈ ${o.tr} (1/1000 em); jarak huruf di editor sekarang ${Math.round(t.tr || 0)}`] : []),
     `Hasil pengukuran otomatis editor: ${metr.join('; ') || 'tidak tersedia'} (target kemiripan bentuk ≥ ${SIM_THRESHOLD}%)`,
     '',
     `Pengaturan yang tersedia di editor saya: pilih font (Helvetica/Arial, Times, Courier, atau font bawaan seperti Roboto, Open Sans, Lato, Montserrat, Poppins, Inter, Carlito, Caladea, Gelasio, EB Garamond, Libre Baskerville, Lora, PT Serif, Crimson Text, dll.), unggah file font sendiri (.ttf/.otf/.woff), ukuran (pt), tebal, miring, warna, dan jarak antar huruf (tracking, satuan 1/1000 em seperti di InDesign: positif = renggang, negatif = rapat; sekarang ${t.tr || 0}). Editor tidak punya kerning per pasangan huruf.`,
