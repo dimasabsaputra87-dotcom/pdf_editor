@@ -1,0 +1,23 @@
+import { createRequire } from 'node:module';
+const { chromium } = createRequire(process.env.PW_ROOT + '/')('playwright');
+import { spawn } from 'node:child_process';
+const [sample] = process.argv.slice(2);
+const srv = spawn('npx', ['vite', 'preview', '--bypass-lock', '--port', '4185', '--strictPort'], { stdio: 'ignore' });
+await new Promise((r) => setTimeout(r, 5000));
+const b = await chromium.launch();
+const p = await b.newPage({ viewport: { width: 1300, height: 900 } });
+p.on('pageerror', (e) => console.log('[pageerror]', e.message));
+await p.goto('http://localhost:4185/');
+await p.setInputFiles('#file-pdf', sample);
+await p.waitForSelector('.txt'); await p.waitForTimeout(1500);
+// pilih semua potongan lewat Shift+klik
+const n = await p.locator('.txt').count();
+for (let i = 0; i < n; i++) await p.locator('.txt').nth(i).click({ modifiers: ['Shift'] });
+await p.locator('.fbar [data-act=merge]').first().click().catch(async () => { await p.getByText('Gabung', { exact: false }).first().click(); });
+await p.waitForTimeout(300);
+console.log('str', JSON.stringify(await p.evaluate(() => window.__S.pages[0].texts.filter((t) => !t.deleted).map((t) => t.str))));
+console.log('mixed', JSON.stringify(await p.evaluate(() => window.__S.pages[0].texts.find((t) => !t.deleted)?.mixed)));
+console.log('status', await p.locator('#status').innerText().catch(() => '?'));
+await p.click('#btn-check'); await p.waitForTimeout(800);
+console.log('report', JSON.stringify(await p.evaluate(() => (window.__S.report || []).map((r) => ({ s: r.str, lv: r.level, sim: r.sim, notes: r.notes.map((x) => x.text) })))));
+await b.close(); srv.kill();

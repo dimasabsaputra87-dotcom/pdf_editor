@@ -178,7 +178,7 @@ async function ensurePage(pi) {
         const def = useOrig ? { family: 'orig', bold: false, italic: false } : { family: o.font.family, bold: o.font.bold, italic: o.font.italic };
         return {
           id: o.id, orig: o, str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle,
-          font: { ...def }, defFont: def, lh: null, origColor: null,
+          font: { ...def }, defFont: def, lh: null, tr: 0, mixed: null, origColor: null,
           color: [0, 0, 0], bg: [255, 255, 255], sampled: false, changed: false, deleted: false,
         };
       });
@@ -668,7 +668,16 @@ function mergeSelected(oneLine) {
   const flat = lines.flatMap((l) => l.items);
   const first = flat[0];
   flat.forEach((t) => t.orig && ensureSampled(pi, t));
-  const lineStrs = lines.map((l) => joinParts(l.items.map((t) => t.str.trim()), ' '));
+  // potongan yang menempel (jarak < ~0,18 em, mis. huruf kapital + small caps) disambung TANPA spasi
+  const lineStrs = lines.map((l) => l.items.reduce((acc, t, i) => {
+    if (i === 0) return t.str.trim();
+    const a = l.items[i - 1];
+    const gap = t.x - (a.x + (a.orig ? a.orig.w : a.fs * 0.5 * a.str.length));
+    return acc + (gap < a.fs * 0.18 ? '' : ' ') + t.str.trim();
+  }, ''));
+  const sizes = flat.map((t) => t.fs), fontsDiffer = flat.some((t) => t.orig && first.orig && t.orig.fontId !== first.orig.fontId);
+  first.mixed = Math.max(...sizes) - Math.min(...sizes) > 0.03 * Math.max(...sizes) || fontsDiffer
+    ? { sizes: [...new Set(sizes.map((v) => Math.round(v * 10) / 10))], fonts: fontsDiffer } : null;
   first.str = oneLine ? joinParts(lineStrs, ' ') : lineStrs.join('\n');
   first.lh = !oneLine && lines.length > 1 ? Math.abs(lines[0].y - lines[1].y) : null;
   first.changed = true; first.deleted = false;
@@ -680,7 +689,8 @@ function mergeSelected(oneLine) {
   S.multi = [];
   buildOverlay(pi);
   select({ pi, kind: first.orig ? 'text' : 'added', id: first.id });
-  status(`${items.length} teks digabung menjadi satu${first.lh ? ' (multi‑baris)' : ''}`, 'ok');
+  if (first.mixed) status(`${items.length} teks digabung, TAPI potongannya berukuran${first.mixed.fonts ? '/berfont' : ''} berbeda (${first.mixed.sizes.join(', ')} pt, mungkin small caps): hasil memakai satu ukuran. Tekan Undo kalau tidak diinginkan.`, 'warn');
+  else status(`${items.length} teks digabung menjadi satu${first.lh ? ' (multi‑baris)' : ''}`, 'ok');
 }
 function deleteMulti() {
   if (!S.multi.length) return;
@@ -819,7 +829,7 @@ function placeText(pi, e) {
   const [x, y] = pdfPoint(P, e);
   pushHistory();
   const a = {
-    id: 'n' + ++S.seq, type: 'text', str: 'Teks baru', x, y, fs: 14, angle: 0, lh: null,
+    id: 'n' + ++S.seq, type: 'text', str: 'Teks baru', x, y, fs: 14, angle: 0, lh: null, tr: 0, mixed: null,
     color: [0, 0, 0], font: { family: 'sans', bold: false, italic: false },
   };
   P.added.push(a);
@@ -884,8 +894,9 @@ async function buildReport() {
         missing = [...new Set([...t.str].filter((c) => c.trim() && !rec.fk.hasGlyphForCodePoint(c.codePointAt(0))))];
       }
       if (usingOrig && !missing.length) {
-        // semua huruf diambil langsung dari font asli: identik, tak perlu diukur
-        m = { widthRatio: 1, weightRatio: 1, iou: 1, perfect: true };
+        // semua huruf ada di font asli: ukur lebar string asli dengan font itu terhadap halaman (bukan sekadar anggap identik)
+        try { m = measureFont({ canvas: P.dom.canvas, vp: P.vp, dpr: dpr(), t, family: css.family }); } catch (_) { m = { skipped: 'gagal mengukur' }; }
+        if (m && !m.skipped && Math.abs(m.widthRatio - 1) <= 0.03) { m.fontOk = true; m.iou = Math.max(m.iou, 0.99); } // lebar cocok: selisih piksel hanya beda renderer
       } else {
         // font pengganti (atau cadangan untuk huruf yang tak ada di subset asli) vs rupa asli di halaman
         let fam = css.family;
@@ -920,15 +931,16 @@ async function buildReport() {
         add('warn', 'Warna teks berbeda dari aslinya');
         fixes.push({ label: 'Kembalikan warna asli', run: () => { t.color = t.origColor.slice(); } });
       }
+      if (t.mixed) add('bad', `Gabungan potongan berukuran${t.mixed.fonts ? '/berfont' : ''} berbeda (${t.mixed.sizes.join(', ')} pt, mungkin small caps) ditulis dengan satu ukuran (${sizeRound(t.fs)} pt): tampilan tidak akan sama dengan aslinya`);
       // 2) kecocokan pengukuran
       let sim = null;
       if (ok) {
         sim = Math.round(m.iou * 100);
-        const dw = usingOrig ? 0 : (m.widthRatio * t.fs) / o.fs + (((t.tr || 0) / 1000) * t.fs * [...o.str].length) / o.w - 1; // lebar string asli pada ukuran sekarang vs lebar asli
+        const dw = (m.widthRatio * t.fs) / o.fs + (((t.tr || 0) / 1000) * t.fs * [...o.str].length) / o.w - 1; // lebar string asli pada ukuran sekarang vs lebar asli
         if (Math.abs(dw) > 0.08) add('bad', `Teks asli akan ${dw > 0 ? 'lebih lebar' : 'lebih sempit'} ${Math.round(Math.abs(dw) * 100)}% dengan font ini`);
         else if (Math.abs(dw) > 0.03) add('warn', `Lebar huruf ${dw > 0 ? 'lebih lebar' : 'lebih sempit'} ${Math.round(Math.abs(dw) * 100)}% dari aslinya`);
         if (Math.abs(dw) > 0.03 && !usingOrig) fixes.push({ label: `Samakan lebar (ukuran ${sizeRound(matchedSize)} pt)`, optional: true, run: () => { t.fs = matchedSize; } });
-        if (Math.abs(dw) > 0.03 && !usingOrig && [...o.str].length > 1) {
+        if (Math.abs(dw) > 0.03 && [...o.str].length > 1) {
           // alternatif: ukuran tetap, selisih lebar dibagi rata ke jarak antar huruf
           const candW = m.widthRatio * o.w * (t.fs / o.fs);                 // lebar string asli (pt) dengan font+ukuran sekarang
           const tr = Math.round((((o.w - candW) / [...o.str].length) / t.fs) * 1000);
@@ -943,7 +955,7 @@ async function buildReport() {
         }
         if (sim < SIM_THRESHOLD) add(sim < 45 ? 'bad' : 'warn', `Kemiripan bentuk ${sim}% (di bawah ${SIM_THRESHOLD}%)`);
       }
-      if (!notes.length) notes.push({ lv: 'ok', text: m?.perfect ? 'Sama dengan font asli' : 'Cocok dengan aslinya' });
+      if (!notes.length) notes.push({ lv: 'ok', text: m?.fontOk ? 'Huruf asli cocok dengan aslinya (lebar & bentuk)' : 'Cocok dengan aslinya' });
       rows.push({ pi, id: t.id, str: t.str, level, notes, fixes, sim, m, family: css.family, skipped: m?.skipped, using: usingLabel });
     }
   }
@@ -1203,7 +1215,7 @@ function renderTextPanel(panel, t) {
   };
   if ($('#p-reset')) $('#p-reset').onclick = () => {
     const s = snapshot();
-    Object.assign(t, { str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle, font: { ...t.defFont }, changed: false, deleted: false, lh: null, tr: 0 });
+    Object.assign(t, { str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle, font: { ...t.defFont }, changed: false, deleted: false, lh: null, tr: 0, mixed: null });
     pushHistory(s); refreshSel(); renderPanel();
   };
   $('#p-del').onclick = () => {
