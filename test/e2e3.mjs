@@ -14,12 +14,12 @@ await p.setInputFiles('#file-pdf', sample);
 await p.waitForSelector('.txt'); await p.waitForTimeout(1000);
 console.log(JSON.stringify(await p.evaluate(() => window.__S.pages[0].texts.map((t) => ({ s: t.str, font: t.font.family, name: t.orig.font.realName, why: t.orig.font.why })))));
 // edit: judul (Roboto Bold) -> tambah huruf baru
-await p.locator('.txt', { hasText: 'Laporan' }).click();
+await p.locator('.txt', { hasText: 'Laporan' }).dblclick();
 await p.keyboard.press('End'); await p.keyboard.type(' Zebra QJX');
-await p.locator('.txt', { hasText: 'Total' }).click();
+await p.locator('.txt', { hasText: 'Total' }).dblclick();
 await p.keyboard.press('End'); await p.keyboard.type(' Quartz');
 await p.keyboard.press('Escape');
-await p.locator('.txt', { hasText: 'Total' }).click();
+await p.locator('.txt', { hasText: 'Total' }).dblclick();
 await p.screenshot({ path: out + '-ui.png' });
 const buf = await p.evaluate(async () => Array.from((await window.__save()).bytes));
 fs.writeFileSync(out + '-edited.pdf', Buffer.from(buf));

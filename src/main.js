@@ -252,10 +252,11 @@ function mountText(pi, t, kind) {
     e.stopPropagation();
     select({ pi, kind, id: t.id });
   });
-  node.addEventListener('click', (e) => {
+  node.addEventListener('dblclick', (e) => {
     if (e.target === mv || S.mode === 'text') return;
     beginEdit(pi, t, kind, e);
   });
+  node.addEventListener('focus', () => updateToolbar());
   node.addEventListener('beforeinput', () => {
     if (!node._snap) node._snap = snapshot();
   });
@@ -271,6 +272,7 @@ function mountText(pi, t, kind) {
     if (!t.changed && kind === 'text') applyText(pi, t, kind);
     if (kind === 'added' && !t.str.trim()) removeAdded(pi, t.id);
     renderPanel(true);
+    updateToolbar();
   });
   node.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') node.blur();
@@ -339,7 +341,7 @@ function applyText(pi, t, kind, typing = false) {
   }
 }
 
-function beginEdit(pi, t, kind, ev) {
+function beginEdit(pi, t, kind, ev, range) {
   const rec = S.pages[pi].nodes.get(`${kind}:${t.id}`);
   if (!rec || t.deleted) return;
   const node = rec.node;
@@ -349,15 +351,29 @@ function beginEdit(pi, t, kind, ev) {
   if (node.contentEditable !== 'plaintext-only') node.contentEditable = 'true';
   applyText(pi, t, kind);
   node.focus({ preventScroll: true });
-  // letakkan kursor pada titik klik
   try {
-    let range;
-    if (document.caretPositionFromPoint) {
-      const p = document.caretPositionFromPoint(ev.clientX, ev.clientY);
-      if (p) { range = document.createRange(); range.setStart(p.offsetNode, p.offset); }
-    } else if (document.caretRangeFromPoint) range = document.caretRangeFromPoint(ev.clientX, ev.clientY);
-    if (range) { const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range); }
+    const sel = getSelection();
+    const tn = node.firstChild;
+    if (range && tn?.nodeType === 3) {
+      // pertahankan bagian yang tadi dipilih; mengetik akan menggantinya
+      const r = document.createRange();
+      r.setStart(tn, Math.min(range.start, tn.length)); r.setEnd(tn, Math.min(range.end, tn.length));
+      sel.removeAllRanges(); sel.addRange(r);
+    } else if (ev) {
+      // letakkan kursor pada titik klik
+      let r;
+      if (document.caretPositionFromPoint) {
+        const p = document.caretPositionFromPoint(ev.clientX, ev.clientY);
+        if (p) { r = document.createRange(); r.setStart(p.offsetNode, p.offset); }
+      } else if (document.caretRangeFromPoint) r = document.caretRangeFromPoint(ev.clientX, ev.clientY);
+      if (r) { sel.removeAllRanges(); sel.addRange(r); }
+    } else if (tn?.nodeType === 3) {
+      const r = document.createRange(); r.setStart(tn, tn.length); r.collapse(true);
+      sel.removeAllRanges(); sel.addRange(r);
+    }
   } catch (_) { /* abaikan */ }
+  S.textSel = null;
+  updateToolbar();
 }
 
 function ensureSampled(pi, t) {
@@ -514,7 +530,7 @@ function startDrag(e, pi, t, kind) {
     const p = pdfPoint(P, ev);
     t.x = ox + (p[0] - start[0]); t.y = oy + (p[1] - start[1]);
     if (!moved) { moved = true; t.changed = true; }
-    applyText(pi, t, kind);
+    applyText(pi, t, kind); updateToolbar();
   };
   const up = () => {
     removeEventListener('pointermove', mm); removeEventListener('pointerup', up);
@@ -548,7 +564,7 @@ function startImageDrag(e, pi, im, kind, mode) {
       if (!north) y = o.y + o.h - h;
       Object.assign(im, { x, y, w, h });
     }
-    applyImage(pi, im, kind);
+    applyImage(pi, im, kind); updateToolbar();
   };
   const up = () => {
     removeEventListener('pointermove', mm); removeEventListener('pointerup', up);
@@ -560,10 +576,64 @@ function startImageDrag(e, pi, im, kind, mode) {
 
 // ---------------------------------------------------------------- seleksi
 function select(sel) {
+  if (!sel || !S.sel || sel.id !== S.sel.id || sel.kind !== S.sel.kind || sel.pi !== S.sel.pi) S.textSel = null;
   S.sel = sel;
   markSelected();
   renderPanel();
 }
+
+// ---------------------------------------------------------------- toolbar mengambang
+const fbar = el('div', 'fbar');
+fbar.hidden = true;
+document.body.appendChild(fbar);
+fbar.addEventListener('mousedown', (e) => e.preventDefault()); // jaga seleksi teks
+fbar.addEventListener('click', (e) => {
+  const act = e.target.closest('[data-act]')?.dataset.act;
+  const it = getSel();
+  if (!act || !it) return;
+  if (act === 'edit') beginEdit(S.sel.pi, it, S.sel.kind, null, S.textSel);
+  else if (act === 'done') document.activeElement?.blur();
+  else if (act === 'replace') $('#i-replace')?.click();
+  else if (act === 'del') ($('#p-del') || $('#i-del'))?.click();
+});
+function updateToolbar() {
+  const it = S.pdf && getSel();
+  const rec = it && S.pages[S.sel.pi]?.nodes.get(`${S.sel.kind}:${S.sel.id}`);
+  if (!rec || it.deleted) { fbar.hidden = true; return; }
+  const r = rec.node.getBoundingClientRect();
+  const vr = $('#viewer').getBoundingClientRect();
+  if (r.bottom < vr.top + 4 || r.top > vr.bottom - 4) { fbar.hidden = true; return; }
+  const editing = document.activeElement === rec.node;
+  let h = '';
+  if (isImg(it)) h += '<button data-act="replace">⇄ Ganti</button>';
+  else if (editing) h += '<button data-act="done" class="ok">✔ Selesai</button>';
+  else h += `<button data-act="edit" class="ok">✎ ${S.textSel ? 'Edit bagian terpilih' : 'Edit teks'}</button>`;
+  h += '<button data-act="del">🗑 Hapus</button>';
+  fbar.innerHTML = h;
+  fbar.hidden = false;
+  const w = fbar.offsetWidth;
+  let top = r.top - 42;
+  if (top < vr.top + 4) top = r.bottom + 8;
+  fbar.style.left = Math.max(8, Math.min(r.left, innerWidth - w - 8)) + 'px';
+  fbar.style.top = top + 'px';
+}
+// sebagian teks yang diseret/dipilih dengan mouse -> tombol menjadi "Edit bagian terpilih"
+document.addEventListener('selectionchange', () => {
+  if (!S.sel) return;
+  const it = getSel();
+  if (!it || isImg(it)) return;
+  const rec = S.pages[S.sel.pi]?.nodes.get(`${S.sel.kind}:${S.sel.id}`);
+  if (!rec || document.activeElement === rec.node) return;
+  const sel = getSelection();
+  const tn = rec.node.firstChild;
+  let next = null;
+  if (sel.rangeCount && !sel.isCollapsed && tn && sel.anchorNode === tn && sel.focusNode === tn) {
+    next = { start: Math.min(sel.anchorOffset, sel.focusOffset), end: Math.max(sel.anchorOffset, sel.focusOffset) };
+  }
+  if (JSON.stringify(next) !== JSON.stringify(S.textSel)) { S.textSel = next; updateToolbar(); }
+});
+$('#viewer').addEventListener('scroll', () => updateToolbar(), { passive: true });
+addEventListener('resize', () => updateToolbar());
 function markSelected() {
   document.querySelectorAll('.sel').forEach((n) => n.classList.remove('sel'));
   document.querySelectorAll('.hnd').forEach((n) => n.remove());
@@ -635,6 +705,7 @@ function removeAdded(pi, id) {
 
 // ---------------------------------------------------------------- panel
 function renderPanel(soft) {
+  updateToolbar();
   const panel = $('#panel');
   if (soft && panel.contains(document.activeElement) && document.activeElement.tagName !== 'BUTTON') return;
   if (!S.pdf) { panel.innerHTML = '<div class="hint">Buka PDF untuk mulai.</div>'; return; }
@@ -713,7 +784,7 @@ function renderTextPanel(panel, t) {
       ${o ? '<button id="p-reset" class="btn">Reset ke asli</button>' : ''}
       <button id="p-del" class="btn danger">Hapus teks</button>
     </div>
-    <div class="hint small">Klik teks di halaman untuk mengetik langsung. Tarik ikon ✥ untuk memindahkan.</div>`;
+    <div class="hint small">Klik teks lalu tekan ✎ Edit (atau klik dua kali / Enter). Seret untuk memilih sebagian huruf. Tarik ikon ✥ untuk memindahkan.</div>`;
 
   const mut = (fn) => () => { const s = snapshot(); fn(); if (o) { t.changed = true; ensureSampled(S.sel.pi, t); } pushHistory(s); refreshSel(); };
   $('#p-family').onchange = (e) => mut(() => { t.font.family = e.target.value; })();
@@ -866,6 +937,9 @@ addEventListener('keydown', (e) => {
   else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
   else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); if (S.pdf) save(); }
   else if (e.key === 'Escape' && S.mode) setMode(null);
+  else if (e.key === 'Enter' && S.sel && !document.activeElement?.isContentEditable && !/INPUT|SELECT|TEXTAREA|BUTTON/.test(document.activeElement?.tagName || '') && getSel() && !isImg(getSel())) {
+    e.preventDefault(); beginEdit(S.sel.pi, getSel(), S.sel.kind, null, S.textSel);
+  }
   else if ((e.key === 'Delete' || e.key === 'Backspace') && S.sel && !document.activeElement?.isContentEditable && !/INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName || '')) {
     const b = $('#i-del') || $('#p-del'); if (b) { e.preventDefault(); b.click(); }
   }
