@@ -20,6 +20,15 @@ const FONTS = [
   ['raleway', 'Raleway', 'sans', /raleway/],
   ['merriweather', 'Merriweather', 'serif', /merriweather/],
   ['playfair-display', 'Playfair Display', 'serif', /playfair/],
+  ['eb-garamond', 'EB Garamond', 'serif', /garamond/],
+  ['libre-baskerville', 'Libre Baskerville', 'serif', /baskerville/],
+  ['lora', 'Lora', 'serif', /^lora/],
+  ['pt-serif', 'PT Serif', 'serif', /ptserif/],
+  ['source-serif-4', 'Source Serif', 'serif', /sourceserif/],
+  ['crimson-text', 'Crimson Text', 'serif', /crimson/],
+  ['fira-sans', 'Fira Sans', 'sans', /firasans/],
+  ['work-sans', 'Work Sans', 'sans', /worksans/],
+  ['pt-sans', 'PT Sans', 'sans', /ptsans/],
 ];
 let out = '// DIHASILKAN oleh scripts/gen-fontlib.mjs — jangan diedit manual\n';
 const entries = [];

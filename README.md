@@ -28,7 +28,8 @@ Catatan: repo private butuh paket GitHub berbayar untuk Pages.
 ## Cara kerja & batasan
 Teks/gambar asli yang diubah **ditutup** dengan kotak berwarna latar, lalu teks/gambar baru digambar di atasnya (pdf-lib).
 - Konten lama tetap ada di balik penutup (bisa terbaca lewat copy/search); jangan dipakai sebagai redaksi data sensitif.
-- Font asli hanya bisa dipakai ulang bila berformat TrueType (glyf) dan punya pemetaan Unicode. Font CFF/Type1 atau font tanpa pemetaan dianggap tidak bisa dipakai ulang; editor memakai font pengganti (tanda ≈ bila hanya ditebak dari bentuknya). Untuk hasil identik, unggah file font aslinya.
+- Font asli bisa dipakai ulang bila berformat TrueType atau OpenType‑CFF dan punya pemetaan Unicode. Jika tidak, editor memakai font pengganti.
+- Bila nama font tidak dikenal, rupa hurufnya dibandingkan dengan library (kemiringan, tebal, bentuk) dan dipilih yang paling mirip (tanda ≈ di panel). Untuk hasil identik, unggah file font aslinya.
 - Kerning/jarak huruf khusus dari PDF asli tidak ikut terbawa, sehingga lebar teks bisa sedikit berbeda.
 - Daftar font library dibuat oleh `node scripts/gen-fontlib.mjs` (sumber: paket @fontsource).
 - Font bawaan hanya mendukung karakter Latin (WinAnsi); karakter lain diganti `?` dan ada peringatan — unggah font kustom.

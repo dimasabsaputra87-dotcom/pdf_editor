@@ -1,5 +1,5 @@
 // Menulis hasil edit ke PDF asli memakai pdf-lib.
-import { PDFDocument, StandardFonts, rgb, degrees } from 'pdf-lib';
+import { PDFDocument, StandardFonts, rgb, degrees, CustomFontEmbedder } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import { standardName, customFonts, origFonts, GENERIC, getLibBytes, resolveLib } from './fonts.js';
 
@@ -17,6 +17,28 @@ const STD = {
   'Courier-Oblique': StandardFonts.CourierOblique,
   'Courier-BoldOblique': StandardFonts.CourierBoldOblique,
 };
+
+// Font OpenType-CFF: PDF mengharapkan stream CFF mentah (FontFile3/CIDFontType0C), bukan seluruh file OTF.
+function extractCffTable(otf) {
+  const dv = new DataView(otf.buffer, otf.byteOffset, otf.byteLength);
+  const n = dv.getUint16(4);
+  for (let i = 0; i < n; i++) {
+    const o = 12 + i * 16;
+    const tag = String.fromCharCode(otf[o], otf[o + 1], otf[o + 2], otf[o + 3]);
+    if (tag === 'CFF ') return otf.slice(dv.getUint32(o + 8), dv.getUint32(o + 8) + dv.getUint32(o + 12));
+  }
+  return otf;
+}
+if (!CustomFontEmbedder.prototype.__cffPatched) {
+  const orig = CustomFontEmbedder.prototype.serializeFont;
+  const hasCff = (font) => !!(font?.cff || font?.directory?.tables?.['CFF ']);
+  CustomFontEmbedder.prototype.isCFF = function () { return hasCff(this.font); };
+  CustomFontEmbedder.prototype.serializeFont = async function () {
+    const data = await orig.call(this);
+    return hasCff(this.font) ? extractCffTable(data) : data;
+  };
+  CustomFontEmbedder.prototype.__cffPatched = true;
+}
 
 const c01 = (c) => rgb(c[0] / 255, c[1] / 255, c[2] / 255);
 
