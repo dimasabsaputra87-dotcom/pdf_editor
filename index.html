@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="id">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>PDF Editor</title>
+</head>
+<body>
+  <div id="app">
+    <header id="topbar">
+      <div class="brand">📄 PDF Editor</div>
+      <button id="btn-open" class="btn primary">Buka PDF</button>
+      <input id="file-pdf" type="file" accept="application/pdf" hidden />
+      <span class="sep"></span>
+      <button id="btn-undo" class="btn" disabled title="Ctrl+Z">↶ Undo</button>
+      <button id="btn-redo" class="btn" disabled title="Ctrl+Shift+Z">↷ Redo</button>
+      <span class="sep"></span>
+      <button id="btn-add-text" class="btn" disabled>＋ Teks</button>
+      <button id="btn-add-image" class="btn" disabled>＋ Gambar</button>
+      <input id="file-image" type="file" accept="image/png,image/jpeg" hidden />
+      <span class="sep"></span>
+      <button id="zoom-out" class="btn" disabled>−</button>
+      <span id="zoom-label">100%</span>
+      <button id="zoom-in" class="btn" disabled>＋</button>
+      <span class="spacer"></span>
+      <span id="status"></span>
+      <button id="btn-save" class="btn accent" disabled>⬇ Simpan PDF</button>
+    </header>
+    <main id="workspace">
+      <div id="viewer">
+        <div id="empty">
+          <h2>Edit teks &amp; gambar di PDF</h2>
+          <p>Klik <b>Buka PDF</b> atau seret file PDF ke sini.</p>
+          <ul>
+            <li>Klik teks mana saja untuk mengeditnya — font, ukuran &amp; warna terdeteksi otomatis.</li>
+            <li>Klik gambar untuk memindah, mengubah ukuran, mengganti, atau menghapus.</li>
+            <li>Semua diproses di browser Anda; file tidak diunggah ke server.</li>
+          </ul>
+        </div>
+        <div id="pages"></div>
+      </div>
+      <aside id="panel"></aside>
+    </main>
+  </div>
+  <script type="module" src="/src/main.js"></script>
+</body>
+</html>

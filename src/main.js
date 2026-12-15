@@ -1,0 +1,838 @@
+import './style.css';
+import * as pdfjs from 'pdfjs-dist';
+import { loadPdf, extractText, extractImages } from './extract.js';
+import { exportPdf } from './exporter.js';
+import { FAMILIES, customFonts, registerCustomFont, cssFor, standardName } from './fonts.js';
+import { sampleBox } from './sample.js';
+
+const { Util } = pdfjs;
+const $ = (s) => document.querySelector(s);
+const el = (tag, cls, html) => { const e = document.createElement(tag); if (cls) e.className = cls; if (html != null) e.innerHTML = html; return e; };
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+const toHex = (c) => '#' + c.map((v) => Math.round(v).toString(16).padStart(2, '0')).join('');
+const fromHex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+const r1 = (v) => Math.round(v * 10) / 10;
+
+// ---------------------------------------------------------------- state
+const S = {
+  name: 'dokumen.pdf', bytes: null, pdf: null,
+  pages: [], scale: 1, sel: null, mode: null,
+  assets: new Map(), history: [], future: [], visible: new Map(), curPage: 0, seq: 0,
+};
+window.__S = S; // untuk debugging / test
+
+const dpr = () => Math.min(window.devicePixelRatio || 1, 2);
+const status = (msg, kind) => { const s = $('#status'); s.textContent = msg || ''; s.className = kind || ''; };
+
+// ---------------------------------------------------------------- history
+function snapshot() {
+  return JSON.stringify(S.pages.map((P) => P && ({
+    texts: P.texts.map(({ orig, ...r }) => r),
+    images: P.images.map(({ orig, objId, ...r }) => r),
+    added: P.added,
+  })));
+}
+function restore(str) {
+  const data = JSON.parse(str);
+  data.forEach((d, i) => {
+    const P = S.pages[i];
+    if (!P || !d) return;
+    d.texts.forEach((r) => { const t = P.texts.find((x) => x.id === r.id); if (t) Object.assign(t, r); });
+    d.images.forEach((r) => { const m = P.images.find((x) => x.id === r.id); if (m) Object.assign(m, r); });
+    P.added = d.added;
+  });
+  S.sel = null;
+  S.pages.forEach((P, i) => P.ready && buildOverlay(i));
+  renderPanel();
+}
+function pushHistory(snap = snapshot()) {
+  S.history.push(snap);
+  if (S.history.length > 100) S.history.shift();
+  S.future = [];
+  syncButtons();
+}
+function undo() {
+  if (!S.history.length) return;
+  S.future.push(snapshot());
+  restore(S.history.pop());
+  syncButtons();
+}
+function redo() {
+  if (!S.future.length) return;
+  S.history.push(snapshot());
+  restore(S.future.pop());
+  syncButtons();
+}
+function syncButtons() {
+  const has = !!S.pdf;
+  $('#btn-undo').disabled = !S.history.length;
+  $('#btn-redo').disabled = !S.future.length;
+  for (const id of ['#btn-save', '#btn-add-text', '#btn-add-image', '#zoom-in', '#zoom-out']) $(id).disabled = !has;
+  $('#zoom-label').textContent = Math.round(S.scale * 100) + '%';
+}
+
+// ---------------------------------------------------------------- baseline metrik
+const blCache = new Map();
+function baselineRatio(css, A, D) {
+  const key = `${css.family}|${css.weight}|${css.style}|${A}|${D}`;
+  if (blCache.has(key)) return blCache.get(key);
+  const p = el('div');
+  p.style.cssText = `position:absolute;visibility:hidden;white-space:pre;font-size:100px;line-height:${(A - D) * 100}px;font-family:${css.family};font-weight:${css.weight};font-style:${css.style}`;
+  p.innerHTML = 'Hxg<span style="display:inline-block;width:0;height:0"></span>';
+  document.body.appendChild(p);
+  const r = (p.lastChild.getBoundingClientRect().bottom - p.getBoundingClientRect().top) / 100;
+  p.remove();
+  blCache.set(key, r);
+  return r;
+}
+
+// ---------------------------------------------------------------- buka PDF
+async function openPdf(file) {
+  try {
+    status('Membuka PDF…');
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    const pdf = await loadPdf(bytes);
+    S.name = file.name; S.bytes = bytes; S.pdf = pdf;
+    S.history = []; S.future = []; S.sel = null; S.assets.clear();
+    S.pages = Array.from({ length: pdf.numPages }, () => null);
+    const first = await pdf.getPage(1);
+    const v = first.getViewport({ scale: 1 });
+    const avail = $('#viewer').clientWidth - 48;
+    S.scale = Math.max(0.5, Math.min(1.6, avail / v.width));
+    $('#empty').style.display = 'none';
+    await buildPages();
+    syncButtons();
+    renderPanel();
+    status(`${pdf.numPages} halaman dimuat`, 'ok');
+  } catch (e) {
+    console.error(e);
+    status('Gagal membuka PDF: ' + e.message, 'err');
+  }
+}
+
+let observer;
+async function buildPages() {
+  const host = $('#pages');
+  host.innerHTML = '';
+  observer?.disconnect();
+  observer = new IntersectionObserver((entries) => {
+    for (const en of entries) {
+      const pi = +en.target.dataset.pi;
+      S.visible.set(pi, en.intersectionRatio);
+      if (en.isIntersecting) ensurePage(pi);
+    }
+    let best = 0, bv = -1;
+    S.visible.forEach((v, k) => { if (v > bv) { bv = v; best = k; } });
+    S.curPage = best;
+  }, { root: $('#viewer'), rootMargin: '400px 0px', threshold: [0, 0.25, 0.5, 0.75, 1] });
+
+  for (let i = 0; i < S.pdf.numPages; i++) {
+    const old = S.pages[i];
+    const pdfPage = old?.pdfPage || (await S.pdf.getPage(i + 1));
+    const vp = pdfPage.getViewport({ scale: S.scale });
+    const P = old || { pdfPage, texts: [], images: [], added: [], extracted: false };
+    Object.assign(P, { vp, ready: false, nodes: new Map() });
+    S.pages[i] = P;
+    const pageEl = el('div', 'page');
+    pageEl.dataset.pi = i;
+    pageEl.style.width = vp.width + 'px';
+    pageEl.style.height = vp.height + 'px';
+    const canvas = el('canvas');
+    const overlay = el('div', 'overlay');
+    pageEl.append(canvas, overlay, el('div', 'pageno', `Hal ${i + 1}`));
+    host.appendChild(pageEl);
+    P.dom = { page: pageEl, canvas, overlay };
+    overlay.addEventListener('pointerdown', (e) => {
+      if (e.target === overlay) {
+        if (S.mode === 'text') { e.preventDefault(); placeText(i, e); return; }
+        select(null);
+      }
+    });
+    observer.observe(pageEl);
+  }
+}
+
+async function ensurePage(pi) {
+  const P = S.pages[pi];
+  if (!P || P.ready || P.busy) return;
+  P.busy = true;
+  try {
+    const d = dpr();
+    const vp = P.pdfPage.getViewport({ scale: S.scale * d });
+    const c = P.dom.canvas;
+    c.width = Math.floor(vp.width); c.height = Math.floor(vp.height);
+    c.style.width = P.vp.width + 'px'; c.style.height = P.vp.height + 'px';
+    const task = P.pdfPage.render({ canvasContext: c.getContext('2d', { willReadFrequently: true }), viewport: vp });
+    const ext = P.extracted ? null : Promise.all([extractText(P.pdfPage), extractImages(P.pdfPage)]);
+    await task.promise;
+    if (ext) {
+      const [texts, images] = await ext;
+      P.texts = texts.map((o) => ({
+        id: o.id, orig: o, str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle,
+        font: { family: o.font.family, bold: o.font.bold, italic: o.font.italic },
+        color: [0, 0, 0], bg: [255, 255, 255], sampled: false, changed: false, deleted: false,
+      }));
+      P.images = images.map((o) => ({
+        id: o.id, orig: o, objId: o.objId, x: o.x, y: o.y, w: o.w, h: o.h,
+        asset: null, fill: [255, 255, 255], sampled: false, changed: false, deleted: false,
+      }));
+      P.extracted = true;
+    }
+    P.ready = true;
+    buildOverlay(pi);
+    renderPanel();
+  } catch (e) {
+    console.error(e);
+  } finally { P.busy = false; }
+}
+
+// ---------------------------------------------------------------- overlay
+function buildOverlay(pi) {
+  const P = S.pages[pi];
+  P.dom.overlay.innerHTML = '';
+  P.nodes.clear();
+  for (const m of P.images) mountImage(pi, m);
+  for (const t of P.texts) mountText(pi, t, 'text');
+  for (const a of P.added) a.type === 'text' ? mountText(pi, a, 'added') : mountAdded(pi, a);
+  if (S.sel && S.sel.pi === pi) markSelected();
+}
+
+function pdfPoint(P, ev) {
+  const r = P.dom.page.getBoundingClientRect();
+  return P.vp.convertToPdfPoint(ev.clientX - r.left, ev.clientY - r.top);
+}
+
+// ---- teks (asli & baru)
+function mountText(pi, t, kind) {
+  const P = S.pages[pi];
+  const cover = t.orig ? el('div', 'cover') : null;
+  const node = el('div', 'txt' + (kind === 'added' ? ' added' : ''));
+  node.dataset.key = `${kind}:${t.id}`;
+  node.spellcheck = false;
+  const mv = el('div', 'mv', '✥'); mv.title = 'Geser'; mv.contentEditable = 'false';
+  node.append(document.createTextNode(t.str), mv);
+  if (cover) P.dom.overlay.appendChild(cover);
+  P.dom.overlay.appendChild(node);
+  P.nodes.set(`${kind}:${t.id}`, { node, cover, kind });
+  applyText(pi, t, kind);
+
+  node.addEventListener('pointerdown', (e) => {
+    if (S.mode === 'text') return;
+    if (e.target === mv) return;
+    e.stopPropagation();
+    select({ pi, kind, id: t.id });
+  });
+  node.addEventListener('click', (e) => {
+    if (e.target === mv || S.mode === 'text') return;
+    beginEdit(pi, t, kind, e);
+  });
+  node.addEventListener('beforeinput', () => {
+    if (!node._snap) node._snap = snapshot();
+  });
+  node.addEventListener('input', () => {
+    if (node._snap) { pushHistory(node._snap); node._snap = null; }
+    t.str = readText(node);
+    t.changed = true;
+    applyText(pi, t, kind, true);
+  });
+  node.addEventListener('blur', () => {
+    node._snap = null;
+    node.contentEditable = 'false';
+    if (!t.changed && kind === 'text') applyText(pi, t, kind);
+    if (kind === 'added' && !t.str.trim()) removeAdded(pi, t.id);
+    renderPanel(true);
+  });
+  node.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') node.blur();
+  });
+  node.addEventListener('paste', (e) => {
+    e.preventDefault();
+    document.execCommand('insertText', false, e.clipboardData.getData('text/plain'));
+  });
+  mv.addEventListener('pointerdown', (e) => startDrag(e, pi, t, kind));
+}
+
+const readText = (node) => {
+  let s = '';
+  for (const n of node.childNodes) if (n.nodeType === 3) s += n.nodeValue;
+  else if (n.nodeName === 'BR') s += '\n';
+  else if (n.nodeType === 1 && !n.classList.contains('mv')) s += (s && !s.endsWith('\n') ? '\n' : '') + n.textContent;
+  return s.replace(/ /g, ' ');
+};
+
+function setNodeText(node, str) {
+  for (const n of [...node.childNodes]) if (!(n.nodeType === 1 && n.classList.contains('mv'))) n.remove();
+  node.insertBefore(document.createTextNode(str), node.firstChild);
+}
+
+function applyText(pi, t, kind, typing = false) {
+  const P = S.pages[pi];
+  const rec = P.nodes.get(`${kind}:${t.id}`);
+  if (!rec) return;
+  const { node, cover } = rec;
+  const ca = Math.cos(t.angle || 0), sa = Math.sin(t.angle || 0);
+  const m = Util.transform(P.vp.transform, [ca * t.fs, sa * t.fs, -sa * t.fs, ca * t.fs, t.x, t.y]);
+  const px = Math.hypot(m[0], m[1]);
+  const ang = Math.atan2(m[1], m[0]);
+  const A = t.orig ? t.orig.ascent : 0.92, D = t.orig ? t.orig.descent : -0.25;
+  const H = (A - D) * px;
+  const css = cssFor(t.font);
+  const bo = baselineRatio(css, A, D) * px;
+  const editing = document.activeElement === node;
+  const visible = t.changed || editing || kind === 'added';
+
+  Object.assign(node.style, {
+    fontFamily: css.family, fontWeight: css.weight, fontStyle: css.style,
+    fontSize: px + 'px', lineHeight: H + 'px', minHeight: H + 'px',
+    minWidth: t.orig && !t.changed ? t.orig.w * P.vp.scale + 'px' : '4px',
+    transform: `translate(${m[4]}px, ${m[5] - bo}px) rotate(${ang}rad)`,
+    color: visible ? toHex(t.color) : 'transparent',
+    display: t.deleted ? 'none' : '',
+  });
+  if (!typing && readText(node) !== t.str) setNodeText(node, t.str);
+
+  if (cover) {
+    const o = t.orig;
+    const om = Util.transform(P.vp.transform, [Math.cos(o.angle) * o.fs, Math.sin(o.angle) * o.fs, -Math.sin(o.angle) * o.fs, Math.cos(o.angle) * o.fs, o.x, o.y]);
+    const opx = Math.hypot(om[0], om[1]), oang = Math.atan2(om[1], om[0]);
+    const pad = 1;
+    Object.assign(cover.style, {
+      width: o.w * P.vp.scale + pad * 2 + 'px', height: (o.ascent - o.descent) * opx + pad * 2 + 'px',
+      transform: `translate(${om[4]}px, ${om[5]}px) rotate(${oang}rad) translate(${-pad}px, ${-o.ascent * opx - pad}px)`,
+      background: toHex(t.bg),
+      display: t.changed || editing ? 'block' : 'none',
+    });
+  }
+}
+
+function beginEdit(pi, t, kind, ev) {
+  const rec = S.pages[pi].nodes.get(`${kind}:${t.id}`);
+  if (!rec || t.deleted) return;
+  const node = rec.node;
+  if (document.activeElement === node) return;
+  ensureSampled(pi, t);
+  node.contentEditable = 'plaintext-only';
+  if (node.contentEditable !== 'plaintext-only') node.contentEditable = 'true';
+  applyText(pi, t, kind);
+  node.focus({ preventScroll: true });
+  // letakkan kursor pada titik klik
+  try {
+    let range;
+    if (document.caretPositionFromPoint) {
+      const p = document.caretPositionFromPoint(ev.clientX, ev.clientY);
+      if (p) { range = document.createRange(); range.setStart(p.offsetNode, p.offset); }
+    } else if (document.caretRangeFromPoint) range = document.caretRangeFromPoint(ev.clientX, ev.clientY);
+    if (range) { const sel = getSelection(); sel.removeAllRanges(); sel.addRange(range); }
+  } catch (_) { /* abaikan */ }
+}
+
+function ensureSampled(pi, t) {
+  if (t.sampled || !t.orig) return;
+  const P = S.pages[pi], o = t.orig, d = dpr();
+  const corners = [
+    [0, o.descent * o.fs], [o.w, o.descent * o.fs], [0, o.ascent * o.fs], [o.w, o.ascent * o.fs],
+  ].map(([lx, ly]) => P.vp.convertToViewportPoint(
+    o.x + Math.cos(o.angle) * lx - Math.sin(o.angle) * ly,
+    o.y + Math.sin(o.angle) * lx + Math.cos(o.angle) * ly));
+  const xs = corners.map((c) => c[0] * d), ys = corners.map((c) => c[1] * d);
+  const res = sampleBox(P.dom.canvas, Math.min(...xs), Math.min(...ys), Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
+  if (res) { t.bg = res.bg; t.color = res.fg; }
+  t.sampled = true;
+}
+
+// ---- gambar
+function mountImage(pi, im) {
+  const P = S.pages[pi];
+  const cover = el('div', 'cover');
+  const node = el('div', 'imgbox');
+  node.dataset.key = `image:${im.id}`;
+  P.dom.overlay.append(cover, node);
+  P.nodes.set(`image:${im.id}`, { node, cover, kind: 'image' });
+  applyImage(pi, im, 'image');
+  attachImageEvents(pi, im, 'image', node);
+}
+function mountAdded(pi, a) {
+  const P = S.pages[pi];
+  const node = el('div', 'imgbox added');
+  P.dom.overlay.append(node);
+  P.nodes.set(`added:${a.id}`, { node, kind: 'added' });
+  applyImage(pi, a, 'added');
+  attachImageEvents(pi, a, 'added', node);
+}
+function applyImage(pi, im, kind) {
+  const P = S.pages[pi];
+  const { node, cover } = P.nodes.get(`${kind}:${im.id}`);
+  const [x1, y1] = P.vp.convertToViewportPoint(im.x, im.y);
+  const [x2, y2] = P.vp.convertToViewportPoint(im.x + im.w, im.y + im.h);
+  const l = Math.min(x1, x2), t = Math.min(y1, y2);
+  Object.assign(node.style, { left: l + 'px', top: t + 'px', width: Math.abs(x2 - x1) + 'px', height: Math.abs(y2 - y1) + 'px' });
+  const showImg = kind === 'added' || (im.changed && !im.deleted && im.asset);
+  node.style.display = im.deleted ? 'none' : '';
+  let img = node.querySelector('img');
+  if (showImg && im.asset) {
+    if (!img) { img = el('img'); img.draggable = false; node.prepend(img); }
+    const url = S.assets.get(im.asset)?.url;
+    if (img.src !== url) img.src = url;
+  } else if (img) img.remove();
+  if (cover) {
+    const o = im.orig;
+    const [a1, b1] = P.vp.convertToViewportPoint(o.x, o.y);
+    const [a2, b2] = P.vp.convertToViewportPoint(o.x + o.w, o.y + o.h);
+    Object.assign(cover.style, {
+      left: Math.min(a1, a2) - 1 + 'px', top: Math.min(b1, b2) - 1 + 'px',
+      width: Math.abs(a2 - a1) + 2 + 'px', height: Math.abs(b2 - b1) + 2 + 'px',
+      background: toHex(im.fill), display: im.changed ? 'block' : 'none',
+    });
+  }
+  node.querySelectorAll('.hnd').forEach((h) => h.remove());
+  if (S.sel && S.sel.pi === pi && S.sel.kind === kind && S.sel.id === im.id) addHandles(pi, im, kind, node);
+}
+function attachImageEvents(pi, im, kind, node) {
+  node.addEventListener('pointerdown', async (e) => {
+    if (S.mode === 'text' || e.target.classList.contains('hnd')) return;
+    e.stopPropagation();
+    select({ pi, kind, id: im.id });
+    await ensureAsset(pi, im, kind);
+    startImageDrag(e, pi, im, kind, 'move');
+  });
+}
+function addHandles(pi, im, kind, node) {
+  for (const pos of ['nw', 'ne', 'sw', 'se']) {
+    const h = el('div', 'hnd ' + pos);
+    h.addEventListener('pointerdown', async (e) => {
+      e.stopPropagation();
+      await ensureAsset(pi, im, kind);
+      startImageDrag(e, pi, im, kind, pos);
+    });
+    node.appendChild(h);
+  }
+}
+
+async function ensureAsset(pi, im, kind) {
+  if (im.asset || kind !== 'image') return;
+  const P = S.pages[pi];
+  const sampled = sampleRing(P, im);
+  if (sampled) im.fill = sampled;
+  im.sampled = true;
+  let blob = null;
+  try { blob = await imageBlobFromPdf(P, im); } catch (e) { console.warn('objs gagal, pakai crop', e); }
+  if (!blob) blob = await cropBlob(P, im);
+  addAsset(blob, 'image/png').then((key) => { im.asset = key; });
+}
+function sampleRing(P, im) {
+  const d = dpr();
+  const [x1, y1] = P.vp.convertToViewportPoint(im.orig.x, im.orig.y);
+  const [x2, y2] = P.vp.convertToViewportPoint(im.orig.x + im.orig.w, im.orig.y + im.orig.h);
+  const x = Math.min(x1, x2) * d, y = Math.min(y1, y2) * d, w = Math.abs(x2 - x1) * d, h = Math.abs(y2 - y1) * d;
+  return sampleBox(P.dom.canvas, x - 4, y - 4, w + 8, h + 8, { ring: 4 })?.bg || null;
+}
+async function imageBlobFromPdf(P, im) {
+  if (!im.objId) return null;
+  const obj = await new Promise((res, rej) => {
+    const to = setTimeout(() => rej(new Error('timeout')), 2000);
+    P.pdfPage.objs.get(im.objId, (o) => { clearTimeout(to); res(o); });
+  });
+  if (!obj) return null;
+  const c = document.createElement('canvas');
+  c.width = obj.width; c.height = obj.height;
+  const ctx = c.getContext('2d');
+  if (obj.bitmap) ctx.drawImage(obj.bitmap, 0, 0);
+  else if (obj.data && (obj.kind === 2 || obj.kind === 3)) {
+    const id = ctx.createImageData(obj.width, obj.height);
+    if (obj.kind === 3) id.data.set(obj.data);
+    else for (let i = 0, j = 0; i < obj.data.length; i += 3, j += 4) { id.data[j] = obj.data[i]; id.data[j + 1] = obj.data[i + 1]; id.data[j + 2] = obj.data[i + 2]; id.data[j + 3] = 255; }
+    ctx.putImageData(id, 0, 0);
+  } else return null;
+  return new Promise((r) => c.toBlob(r, 'image/png'));
+}
+async function cropBlob(P, im) {
+  const sc = 3;
+  const vp = P.pdfPage.getViewport({ scale: sc });
+  const c = document.createElement('canvas');
+  c.width = vp.width; c.height = vp.height;
+  await P.pdfPage.render({ canvasContext: c.getContext('2d'), viewport: vp }).promise;
+  const [x1, y1] = vp.convertToViewportPoint(im.orig.x, im.orig.y);
+  const [x2, y2] = vp.convertToViewportPoint(im.orig.x + im.orig.w, im.orig.y + im.orig.h);
+  const x = Math.min(x1, x2), y = Math.min(y1, y2), w = Math.abs(x2 - x1), h = Math.abs(y2 - y1);
+  const o = document.createElement('canvas');
+  o.width = Math.max(1, Math.round(w)); o.height = Math.max(1, Math.round(h));
+  o.getContext('2d').drawImage(c, x, y, w, h, 0, 0, o.width, o.height);
+  return new Promise((r) => o.toBlob(r, 'image/png'));
+}
+async function addAsset(blob, mime) {
+  const key = 'a' + ++S.seq;
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  S.assets.set(key, { bytes, mime, url: URL.createObjectURL(new Blob([bytes], { type: mime })) });
+  return key;
+}
+
+// ---------------------------------------------------------------- drag
+function startDrag(e, pi, t, kind) {
+  e.preventDefault(); e.stopPropagation();
+  select({ pi, kind, id: t.id });
+  const P = S.pages[pi];
+  ensureSampled(pi, t);
+  const snap = snapshot();
+  const start = pdfPoint(P, e);
+  const ox = t.x, oy = t.y;
+  let moved = false;
+  const mm = (ev) => {
+    const p = pdfPoint(P, ev);
+    t.x = ox + (p[0] - start[0]); t.y = oy + (p[1] - start[1]);
+    if (!moved) { moved = true; t.changed = true; }
+    applyText(pi, t, kind);
+  };
+  const up = () => {
+    removeEventListener('pointermove', mm); removeEventListener('pointerup', up);
+    if (moved) pushHistory(snap);
+    renderPanel(true);
+  };
+  addEventListener('pointermove', mm); addEventListener('pointerup', up);
+}
+
+function startImageDrag(e, pi, im, kind, mode) {
+  e.preventDefault();
+  const P = S.pages[pi];
+  const snap = snapshot();
+  const start = pdfPoint(P, e);
+  const o = { x: im.x, y: im.y, w: im.w, h: im.h };
+  const ratio = o.w / o.h;
+  let moved = false;
+  const mm = (ev) => {
+    const p = pdfPoint(P, ev);
+    const dx = p[0] - start[0], dy = p[1] - start[1];
+    if (Math.abs(dx) + Math.abs(dy) < 0.5 && !moved) return;
+    moved = true;
+    if (kind === 'image') im.changed = true;
+    if (mode === 'move') { im.x = o.x + dx; im.y = o.y + dy; }
+    else {
+      let x = o.x, y = o.y, w = o.w, h = o.h;
+      const east = mode.includes('e'), north = mode.includes('n');
+      w = Math.max(8, o.w + (east ? dx : -dx));
+      h = ev.shiftKey ? Math.max(8, o.h + (north ? dy : -dy)) : w / ratio;
+      if (!east) x = o.x + o.w - w;
+      if (!north) y = o.y + o.h - h;
+      Object.assign(im, { x, y, w, h });
+    }
+    applyImage(pi, im, kind);
+  };
+  const up = () => {
+    removeEventListener('pointermove', mm); removeEventListener('pointerup', up);
+    if (moved) pushHistory(snap);
+    renderPanel(true);
+  };
+  addEventListener('pointermove', mm); addEventListener('pointerup', up);
+}
+
+// ---------------------------------------------------------------- seleksi
+function select(sel) {
+  S.sel = sel;
+  markSelected();
+  renderPanel();
+}
+function markSelected() {
+  document.querySelectorAll('.sel').forEach((n) => n.classList.remove('sel'));
+  document.querySelectorAll('.hnd').forEach((n) => n.remove());
+  if (!S.sel) return;
+  const P = S.pages[S.sel.pi];
+  const rec = P?.nodes.get(`${S.sel.kind}:${S.sel.id}`);
+  if (!rec) return;
+  rec.node.classList.add('sel');
+  if (rec.node.classList.contains('imgbox')) {
+    const it = getSel();
+    if (it) addHandles(S.sel.pi, it, S.sel.kind, rec.node);
+  }
+}
+function getSel() {
+  if (!S.sel) return null;
+  const P = S.pages[S.sel.pi];
+  if (S.sel.kind === 'text') return P.texts.find((t) => t.id === S.sel.id);
+  if (S.sel.kind === 'image') return P.images.find((t) => t.id === S.sel.id);
+  return P.added.find((t) => t.id === S.sel.id);
+}
+const isImg = (it) => it && ('w' in it) && !('str' in it);
+
+// ---------------------------------------------------------------- tambah
+function setMode(m) {
+  S.mode = m;
+  $('#pages').classList.toggle('adding', m === 'text');
+  $('#btn-add-text').classList.toggle('on', m === 'text');
+  status(m === 'text' ? 'Klik di halaman untuk menaruh teks baru (Esc untuk batal)' : '');
+}
+function placeText(pi, e) {
+  const P = S.pages[pi];
+  const [x, y] = pdfPoint(P, e);
+  pushHistory();
+  const a = {
+    id: 'n' + ++S.seq, type: 'text', str: 'Teks baru', x, y, fs: 14, angle: 0,
+    color: [0, 0, 0], font: { family: 'sans', bold: false, italic: false },
+  };
+  P.added.push(a);
+  setMode(null);
+  mountText(pi, a, 'added');
+  select({ pi, kind: 'added', id: a.id });
+  const node = P.nodes.get(`added:${a.id}`).node;
+  node.contentEditable = 'plaintext-only';
+  node.focus();
+  const r = document.createRange(); r.selectNodeContents(node.firstChild); const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+}
+async function addImageFile(file) {
+  const pi = S.curPage, P = S.pages[pi];
+  const mime = file.type === 'image/png' ? 'image/png' : 'image/jpeg';
+  const buf = await file.arrayBuffer();
+  const bmp = await createImageBitmap(new Blob([buf], { type: mime }));
+  const key = await addAsset(new Blob([buf]), mime);
+  const pw = P.vp.width / P.vp.scale, ph = P.vp.height / P.vp.scale;
+  const w = Math.min(bmp.width * 0.75, pw * 0.5), h = w * (bmp.height / bmp.width);
+  pushHistory();
+  const a = { id: 'n' + ++S.seq, type: 'image', asset: key, x: (pw - w) / 2, y: (ph - h) / 2, w, h };
+  P.added.push(a);
+  mountAdded(pi, a);
+  select({ pi, kind: 'added', id: a.id });
+  P.dom.page.scrollIntoView({ block: 'nearest' });
+}
+function removeAdded(pi, id) {
+  const P = S.pages[pi];
+  P.added = P.added.filter((a) => a.id !== id);
+  const rec = P.nodes.get(`added:${id}`);
+  rec?.node.remove(); P.nodes.delete(`added:${id}`);
+  if (S.sel?.id === id) { S.sel = null; renderPanel(); }
+}
+
+// ---------------------------------------------------------------- panel
+function renderPanel(soft) {
+  const panel = $('#panel');
+  if (soft && panel.contains(document.activeElement) && document.activeElement.tagName !== 'BUTTON') return;
+  if (!S.pdf) { panel.innerHTML = '<div class="hint">Buka PDF untuk mulai.</div>'; return; }
+  const it = getSel();
+  if (!it) return renderDocPanel(panel);
+  if (!isImg(it)) return renderTextPanel(panel, it);
+  renderImagePanel(panel, it);
+}
+
+function fontOptions(cur) {
+  let h = '';
+  for (const [k, f] of Object.entries(FAMILIES)) h += `<option value="${k}" ${cur === k ? 'selected' : ''}>${f.label}</option>`;
+  for (const f of customFonts.values()) h += `<option value="${f.id}" ${cur === f.id ? 'selected' : ''}>★ ${esc(f.name)} (unggahan)</option>`;
+  return h;
+}
+
+function renderDocPanel(panel) {
+  const fonts = new Map();
+  S.pages.forEach((P) => P?.texts.forEach((t) => {
+    const k = t.orig.font.realName;
+    const f = fonts.get(k) || { n: 0, f: t.orig.font };
+    f.n++; fonts.set(k, f);
+  }));
+  let rows = '';
+  [...fonts.entries()].sort((a, b) => b[1].n - a[1].n).forEach(([name, v]) => {
+    rows += `<tr><td title="${esc(name)}">${esc(name)}</td><td>${v.n}</td><td>${esc(familyName(v.f))}</td></tr>`;
+  });
+  panel.innerHTML = `
+    <h3>Dokumen</h3>
+    <div class="hint">${esc(S.name)} · ${S.pdf.numPages} halaman<br>Klik teks atau gambar untuk mengedit.</div>
+    <h3>Font terdeteksi</h3>
+    ${rows ? `<table class="fonts"><tr><th>Font asli</th><th>Teks</th><th>Pengganti</th></tr>${rows}</table>` : '<div class="hint">Menunggu halaman dimuat…</div>'}
+    <div class="hint small">Font asli di PDF biasanya hanya berisi huruf yang terpakai (subset), sehingga saat teks diubah dipakai font pengganti yang paling mirip. Untuk hasil identik, unggah file font aslinya (.ttf/.otf) lalu pilih di panel teks.</div>
+    <h3>Pintasan</h3>
+    <div class="hint small">Ctrl+Z / Ctrl+Shift+Z: undo/redo · Esc: selesai edit · Delete: hapus gambar</div>`;
+}
+const familyName = (f) => {
+  const fam = f.family === 'serif' ? 'Times' : f.family === 'mono' ? 'Courier' : 'Helvetica';
+  return fam + (f.bold ? ' Bold' : '') + (f.italic ? ' Italic' : '');
+};
+
+function renderTextPanel(panel, t) {
+  const o = t.orig;
+  const isCustom = customFonts.has(t.font.family);
+  const sameFontCount = o ? S.pages.reduce((n, P) => n + (P ? P.texts.filter((x) => x.orig.font.realName === o.font.realName).length : 0), 0) : 0;
+  panel.innerHTML = `
+    <h3>${o ? 'Teks' : 'Teks baru'}</h3>
+    ${o ? `<div class="fontcard">
+      <div class="lbl">Font asli terdeteksi</div>
+      <div class="big">${esc(o.font.realName)}</div>
+      <div class="meta">${esc(o.font.type || '—')} · ${r1(o.fs)} pt · ${esc(familyName(o.font))}</div>
+    </div>` : ''}
+    <label>Font untuk edit
+      <select id="p-family">${fontOptions(t.font.family)}</select>
+    </label>
+    <div class="row">
+      <button id="p-bold" class="tgl ${t.font.bold ? 'on' : ''}" ${isCustom ? 'disabled' : ''}><b>B</b></button>
+      <button id="p-italic" class="tgl ${t.font.italic ? 'on' : ''}" ${isCustom ? 'disabled' : ''}><i>I</i></button>
+      <label class="inline">Ukuran <input id="p-size" type="number" min="1" max="400" step="0.5" value="${r1(t.fs)}"></label>
+    </div>
+    <div class="row">
+      <label class="inline">Warna teks <input id="p-color" type="color" value="${toHex(t.color)}"></label>
+      ${o ? `<label class="inline" title="Warna kotak penutup teks asli">Latar <input id="p-bg" type="color" value="${toHex(t.bg)}"></label>` : ''}
+    </div>
+    <button id="p-upload" class="btn wide">Unggah font (.ttf / .otf)…</button>
+    <input id="p-fontfile" type="file" accept=".ttf,.otf,.woff" hidden>
+    ${o && sameFontCount > 1 ? `<button id="p-applyall" class="btn wide">Terapkan font ini ke ${sameFontCount} teks ber‑font “${esc(o.font.realName)}”</button>` : ''}
+    <div class="row">
+      ${o ? '<button id="p-reset" class="btn">Reset ke asli</button>' : ''}
+      <button id="p-del" class="btn danger">Hapus teks</button>
+    </div>
+    <div class="hint small">Klik teks di halaman untuk mengetik langsung. Tarik ikon ✥ untuk memindahkan.</div>`;
+
+  const mut = (fn) => () => { const s = snapshot(); fn(); if (o) { t.changed = true; ensureSampled(S.sel.pi, t); } pushHistory(s); refreshSel(); };
+  $('#p-family').onchange = (e) => mut(() => { t.font.family = e.target.value; })();
+  $('#p-bold').onclick = mut(() => { t.font.bold = !t.font.bold; });
+  $('#p-italic').onclick = mut(() => { t.font.italic = !t.font.italic; });
+  $('#p-size').onchange = (e) => mut(() => { t.fs = Math.max(1, +e.target.value || t.fs); })();
+  $('#p-color').oninput = (e) => { t.color = fromHex(e.target.value); t.changed = true; refreshSel(true); };
+  $('#p-color').onchange = () => pushHistory(S._cs);
+  $('#p-color').onfocus = () => { S._cs = snapshot(); };
+  if ($('#p-bg')) {
+    $('#p-bg').onfocus = () => { S._cs = snapshot(); };
+    $('#p-bg').oninput = (e) => { t.bg = fromHex(e.target.value); t.changed = true; refreshSel(true); };
+    $('#p-bg').onchange = () => pushHistory(S._cs);
+  }
+  $('#p-upload').onclick = () => $('#p-fontfile').click();
+  $('#p-fontfile').onchange = async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    try {
+      const cf = await registerCustomFont(f);
+      const s = snapshot(); t.font = { family: cf.id, bold: false, italic: false }; if (o) t.changed = true; pushHistory(s);
+      refreshSel(); status('Font “' + cf.name + '” dipakai', 'ok');
+    } catch (err) { status('Font tidak valid: ' + err.message, 'err'); }
+  };
+  if ($('#p-applyall')) $('#p-applyall').onclick = () => {
+    const s = snapshot();
+    S.pages.forEach((P, pi) => P?.texts.forEach((x) => {
+      if (x.orig.font.realName === o.font.realName) { x.font = { ...t.font }; x.changed = true; ensureSampled(pi, x); }
+    }));
+    pushHistory(s);
+    S.pages.forEach((P, i) => P?.ready && buildOverlay(i));
+    status('Font diterapkan ke semua teks yang sama', 'ok');
+  };
+  if ($('#p-reset')) $('#p-reset').onclick = () => {
+    const s = snapshot();
+    Object.assign(t, { str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle, font: { family: o.font.family, bold: o.font.bold, italic: o.font.italic }, changed: false, deleted: false });
+    pushHistory(s); refreshSel(); renderPanel();
+  };
+  $('#p-del').onclick = () => {
+    const s = snapshot();
+    if (o) { t.deleted = true; t.changed = true; ensureSampled(S.sel.pi, t); }
+    else removeAdded(S.sel.pi, t.id);
+    pushHistory(s);
+    if (o) refreshSel();
+    select(null);
+  };
+}
+
+function refreshSel(typing) {
+  if (!S.sel) return;
+  const it = getSel();
+  if (!it) return;
+  if (isImg(it)) applyImage(S.sel.pi, it, S.sel.kind);
+  else applyText(S.sel.pi, it, S.sel.kind, typing);
+}
+
+function renderImagePanel(panel, im) {
+  const orig = S.sel.kind === 'image';
+  panel.innerHTML = `
+    <h3>${orig ? 'Gambar' : 'Gambar baru'}</h3>
+    <div class="hint">${r1(im.w)} × ${r1(im.h)} pt${orig ? ' · gambar asli di PDF' : ''}</div>
+    <button id="i-replace" class="btn wide">Ganti gambar…</button>
+    <input id="i-file" type="file" accept="image/png,image/jpeg" hidden>
+    ${orig ? `<label class="inline">Warna isian saat dihapus <input id="i-fill" type="color" value="${toHex(im.fill)}"></label>` : ''}
+    <div class="row">
+      ${orig ? '<button id="i-reset" class="btn">Reset</button>' : ''}
+      <button id="i-del" class="btn danger">Hapus gambar</button>
+    </div>
+    <div class="hint small">Seret gambar untuk memindah, seret sudut untuk mengubah ukuran (Shift = bebas rasio).</div>`;
+  const pi = S.sel.pi;
+  $('#i-replace').onclick = () => $('#i-file').click();
+  $('#i-file').onchange = async (e) => {
+    const f = e.target.files[0]; if (!f) return;
+    const mime = f.type === 'image/png' ? 'image/png' : 'image/jpeg';
+    const s = snapshot();
+    const buf = await f.arrayBuffer();
+    const bmp = await createImageBitmap(new Blob([buf], { type: mime }));
+    const key = await addAsset(new Blob([buf]), mime);
+    if (orig) { if (!im.sampled) await ensureAsset(pi, im, 'image'); im.changed = true; im.deleted = false; }
+    im.asset = key;
+    // sesuaikan rasio, pertahankan lebar
+    im.h = im.w * (bmp.height / bmp.width);
+    pushHistory(s); applyImage(pi, im, S.sel.kind); renderPanel();
+  };
+  if ($('#i-fill')) {
+    $('#i-fill').onfocus = () => { S._cs = snapshot(); };
+    $('#i-fill').oninput = (e) => { im.fill = fromHex(e.target.value); refreshSel(); };
+    $('#i-fill').onchange = () => pushHistory(S._cs);
+  }
+  if ($('#i-reset')) $('#i-reset').onclick = () => {
+    const s = snapshot();
+    Object.assign(im, { x: im.orig.x, y: im.orig.y, w: im.orig.w, h: im.orig.h, changed: false, deleted: false, asset: null });
+    pushHistory(s); applyImage(pi, im, 'image'); ensureAsset(pi, im, 'image'); renderPanel();
+  };
+  $('#i-del').onclick = () => {
+    const s = snapshot();
+    if (orig) { if (!im.sampled) { const f = sampleRing(S.pages[pi], im); if (f) im.fill = f; im.sampled = true; } im.changed = true; im.deleted = true; applyImage(pi, im, 'image'); }
+    else removeAdded(pi, im.id);
+    pushHistory(s); select(null);
+  };
+}
+
+// ---------------------------------------------------------------- simpan
+async function save() {
+  try {
+    status('Menyimpan…');
+    // pastikan semua halaman terekstrak agar tidak ada yang terlewat
+    const { bytes, warnings } = await exportPdf(S.bytes, S.pages.map((P) => P && { texts: P.texts, images: P.images, added: P.added }), S.assets);
+    const blob = new Blob([bytes], { type: 'application/pdf' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = S.name.replace(/\.pdf$/i, '') + '-edited.pdf';
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+    status(warnings.length ? `Tersimpan. Karakter tak didukung font (diganti “?”): ${warnings.join(' ')} — unggah font kustom.` : 'PDF tersimpan', warnings.length ? 'warn' : 'ok');
+  } catch (e) {
+    console.error(e);
+    status('Gagal menyimpan: ' + e.message, 'err');
+  }
+}
+window.__save = async () => exportPdf(S.bytes, S.pages.map((P) => P && { texts: P.texts, images: P.images, added: P.added }), S.assets);
+
+// ---------------------------------------------------------------- wiring
+$('#btn-open').onclick = () => $('#file-pdf').click();
+$('#file-pdf').onchange = (e) => e.target.files[0] && openPdf(e.target.files[0]);
+$('#btn-undo').onclick = undo;
+$('#btn-redo').onclick = redo;
+$('#btn-save').onclick = save;
+$('#btn-add-text').onclick = () => setMode(S.mode === 'text' ? null : 'text');
+$('#btn-add-image').onclick = () => $('#file-image').click();
+$('#file-image').onchange = (e) => { if (e.target.files[0]) addImageFile(e.target.files[0]); e.target.value = ''; };
+const zoom = async (f) => {
+  S.scale = Math.min(4, Math.max(0.3, S.scale * f));
+  const y = $('#viewer').scrollTop / $('#viewer').scrollHeight;
+  S.sel = null;
+  S.pages.forEach((P) => { if (P) P.ready = false; });
+  await buildPages();
+  $('#viewer').scrollTop = y * $('#viewer').scrollHeight;
+  syncButtons(); renderPanel();
+};
+$('#zoom-in').onclick = () => zoom(1.2);
+$('#zoom-out').onclick = () => zoom(1 / 1.2);
+
+addEventListener('keydown', (e) => {
+  const mod = e.ctrlKey || e.metaKey;
+  if (mod && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? redo() : undo(); }
+  else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
+  else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); if (S.pdf) save(); }
+  else if (e.key === 'Escape' && S.mode) setMode(null);
+  else if ((e.key === 'Delete' || e.key === 'Backspace') && S.sel && !document.activeElement?.isContentEditable && !/INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName || '')) {
+    const b = $('#i-del') || $('#p-del'); if (b) { e.preventDefault(); b.click(); }
+  }
+});
+const viewer = $('#viewer');
+viewer.addEventListener('dragover', (e) => e.preventDefault());
+viewer.addEventListener('drop', (e) => {
+  e.preventDefault();
+  const f = [...e.dataTransfer.files].find((x) => x.type === 'application/pdf' || /\.pdf$/i.test(x.name));
+  if (f) openPdf(f);
+});
+// preload font bawaan agar pengukuran baseline akurat
+for (const fam of ['Arimo', 'Tinos', 'Cousine']) for (const w of [400, 700]) for (const st of ['normal', 'italic']) document.fonts.load(`${st} ${w} 16px ${fam}`);
+syncButtons();
+renderPanel();

@@ -1,0 +1,16 @@
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import fs from 'node:fs';
+const doc = await PDFDocument.create();
+const page = doc.addPage([595, 842]);
+const h = await doc.embedFont(StandardFonts.Helvetica);
+const hb = await doc.embedFont(StandardFonts.HelveticaBold);
+const t = await doc.embedFont(StandardFonts.TimesRomanItalic);
+const c = await doc.embedFont(StandardFonts.Courier);
+page.drawText('Invoice Nomor 12345', { x: 60, y: 760, size: 24, font: hb, color: rgb(0.1, 0.2, 0.6) });
+page.drawText('Halo dunia, ini teks Helvetica biasa.', { x: 60, y: 720, size: 12, font: h });
+page.drawText('Kalimat serif miring dari Times.', { x: 60, y: 690, size: 14, font: t, color: rgb(0.6, 0, 0) });
+page.drawText('const kode = "monospace";', { x: 60, y: 660, size: 11, font: c });
+const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAoAAAAKCAYAAACNMs+9AAAAFklEQVR42mP8z8BQz0AEYBxVSF+FABJADveWkH6oAAAAAElFTkSuQmCC', 'base64');
+const img = await doc.embedPng(png);
+page.drawImage(img, { x: 60, y: 500, width: 120, height: 120 });
+fs.writeFileSync(process.argv[2], await doc.save());
