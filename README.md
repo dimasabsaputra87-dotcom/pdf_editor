@@ -17,6 +17,14 @@ npm run dev        # pengembangan
 npm run build && npm run preview
 ```
 
+## Deploy ke GitHub Pages
+Workflow `.github/workflows/pages.yml` membangun dan menerbitkan situs setiap push ke `main`.
+1. Gabungkan branch ini ke `main`.
+2. Di GitHub: **Settings → Pages → Source: GitHub Actions**.
+3. Situs tersedia di `https://<user>.github.io/<nama-repo>/` (base path diatur otomatis lewat `BASE_PATH`).
+
+Catatan: repo private butuh paket GitHub berbayar untuk Pages.
+
 ## Cara kerja & batasan
 Teks/gambar asli yang diubah **ditutup** dengan kotak berwarna latar, lalu teks/gambar baru digambar di atasnya (pdf-lib).
 - Konten lama tetap ada di balik penutup (bisa terbaca lewat copy/search); jangan dipakai sebagai redaksi data sensitif.
