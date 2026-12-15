@@ -877,11 +877,27 @@ async function buildReport() {
       const custom = customFonts.has(t.font.family);
 
       // rupa font yang dipakai vs piksel asli (diukur pada ukuran asli)
-      let m = null;
-      try { m = measureFont({ canvas: P.dom.canvas, vp: P.vp, dpr: dpr(), t, family: css.family }); } catch (_) { m = { skipped: 'gagal mengukur' }; }
+      let m = null, missing = [];
+      let usingLabel = usingOrig ? 'Font asli PDF' : famLabel(t.font.family) + variantLabel(t.font);
+      if (usingOrig) {
+        const rec = origFonts.get(o.fontId);
+        missing = [...new Set([...t.str].filter((c) => c.trim() && !rec.fk.hasGlyphForCodePoint(c.codePointAt(0))))];
+      }
+      if (usingOrig && !missing.length) {
+        // semua huruf diambil langsung dari font asli: identik, tak perlu diukur
+        m = { widthRatio: 1, weightRatio: 1, iou: 1, perfect: true };
+      } else {
+        // font pengganti (atau cadangan untuk huruf yang tak ada di subset asli) vs rupa asli di halaman
+        let fam = css.family;
+        if (usingOrig) {
+          const fcss = cssFor(fbOf(t)); await fcss.load(); fam = fcss.family;
+          usingLabel = `Font asli PDF + pengganti untuk huruf baru (${missing.join(' ')}): ${famLabel(fbOf(t).family) + variantLabel(fbOf(t))}`;
+        }
+        try { m = measureFont({ canvas: P.dom.canvas, vp: P.vp, dpr: dpr(), t, family: fam }); } catch (_) { m = { skipped: 'gagal mengukur' }; }
+      }
       const ok = m && !m.skipped;
-      const matchedSize = ok ? o.fs / m.widthRatio : null;       // ukuran agar lebar sama dengan aslinya
-      const sizeIsMatched = ok && Math.abs(t.fs - matchedSize) < 0.2;
+      const matchedSize = ok && !usingOrig ? o.fs / m.widthRatio : null;       // ukuran agar lebar sama dengan aslinya
+      const sizeIsMatched = matchedSize != null && Math.abs(t.fs - matchedSize) < 0.2;
 
       // 0) font diganti dari pilihan awal
       const d = t.defFont;
@@ -908,7 +924,7 @@ async function buildReport() {
       let sim = null;
       if (ok) {
         sim = Math.round(m.iou * 100);
-        const dw = (m.widthRatio * t.fs) / o.fs - 1; // lebar string asli pada ukuran sekarang vs lebar asli
+        const dw = usingOrig ? 0 : (m.widthRatio * t.fs) / o.fs - 1; // lebar string asli pada ukuran sekarang vs lebar asli
         if (Math.abs(dw) > 0.08) add('bad', `Teks asli akan ${dw > 0 ? 'lebih lebar' : 'lebih sempit'} ${Math.round(Math.abs(dw) * 100)}% dengan font ini`);
         else if (Math.abs(dw) > 0.03) add('warn', `Lebar huruf ${dw > 0 ? 'lebih lebar' : 'lebih sempit'} ${Math.round(Math.abs(dw) * 100)}% dari aslinya`);
         if (Math.abs(dw) > 0.03 && !usingOrig) fixes.push({ label: `Samakan lebar (ukuran ${sizeRound(matchedSize)} pt)`, optional: true, run: () => { t.fs = matchedSize; } });
@@ -921,8 +937,8 @@ async function buildReport() {
         }
         if (sim < SIM_THRESHOLD) add(sim < 45 ? 'bad' : 'warn', `Kemiripan bentuk ${sim}% (di bawah ${SIM_THRESHOLD}%)`);
       }
-      if (!notes.length) notes.push({ lv: 'ok', text: usingOrig ? 'Sama dengan font asli' : 'Cocok dengan aslinya' });
-      rows.push({ pi, id: t.id, str: t.str, level, notes, fixes, sim, m, family: css.family, skipped: m?.skipped, using: usingOrig ? 'Font asli PDF' : famLabel(t.font.family) + variantLabel(t.font) });
+      if (!notes.length) notes.push({ lv: 'ok', text: m?.perfect ? 'Sama dengan font asli' : 'Cocok dengan aslinya' });
+      rows.push({ pi, id: t.id, str: t.str, level, notes, fixes, sim, m, family: css.family, skipped: m?.skipped, using: usingLabel });
     }
   }
   return rows;
