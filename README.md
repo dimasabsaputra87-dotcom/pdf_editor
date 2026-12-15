@@ -3,7 +3,7 @@
 Editor PDF berbasis browser (semua diproses lokal, file tidak diunggah).
 
 ## Fitur
-- **Edit teks langsung di halaman**: klik teks lalu ketik. Potongan teks sebaris digabung jadi satu kotak edit.
+- **Edit teks lewat tombol**: klik teks untuk memilihnya, lalu tekan **✎ Edit** di toolbar mengambang (atau klik dua kali / Enter). Seret untuk memilih sebagian huruf, dan tombolnya menjadi **Edit bagian terpilih** sehingga hanya bagian itu yang diganti saat mengetik. Potongan teks sebaris digabung jadi satu kotak edit.
 - **Deteksi & pemakaian font asli**: font yang ter-embed di PDF dibaca ulang dan dipakai langsung untuk huruf yang sudah ada di dalamnya, sehingga hasil edit tidak terlihat berganti font. Huruf yang belum ada di subset diambil dari font pengganti yang dicocokkan lewat nama (Calibri→Carlito, Cambria→Caladea, Georgia→Gelasio, Arial/Helvetica, Times, Courier, Roboto, Open Sans, Lato, Montserrat, Poppins, Inter, dll.). Panel kanan menampilkan font asli, tipe, status ter-embed, dan font yang dipakai.
 - **Ganti font / ukuran / warna / latar**, atau unggah font `.ttf/.otf` sendiri; satu klik untuk menerapkan font ke semua teks yang berfont sama.
 - Warna teks & warna latar diambil otomatis dari hasil render halaman.

@@ -12,7 +12,7 @@ await p.goto('http://localhost:4177/');
 await p.setInputFiles('#file-pdf', sample);
 await p.waitForSelector('.txt'); await p.waitForTimeout(1500);
 console.log(JSON.stringify(await p.evaluate(() => window.__S.pages[0].texts.map((t) => ({ s: t.str, use: t.font.family, name: t.orig.font.realName, fb: t.orig.font.family, why: t.orig.font.why })))));
-await p.locator('.txt', { hasText: needle }).first().click();
+await p.locator('.txt', { hasText: needle }).first().dblclick();
 await p.keyboard.press('End'); await p.keyboard.type(typed);
 await p.waitForTimeout(300);
 await p.screenshot({ path: out + '-ui.png' });

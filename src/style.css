@@ -62,3 +62,12 @@ table.fonts { width: 100%; border-collapse: collapse; font-size: 12px; }
 table.fonts th { text-align: left; color: var(--muted); font-weight: 600; padding: 3px 4px; }
 table.fonts td { padding: 3px 4px; border-top: 1px solid var(--line); max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 @media (max-width: 800px) { #panel { width: 220px; } }
+
+.fbar { position: fixed; z-index: 50; display: flex; gap: 4px; padding: 4px; background: #1d2430; border-radius: 9px; box-shadow: 0 4px 16px rgba(0,0,0,.28); }
+.fbar[hidden] { display: none; }
+.fbar button { border: 0; background: transparent; color: #fff; padding: 6px 10px; border-radius: 6px; font: 13px system-ui, sans-serif; cursor: pointer; white-space: nowrap; }
+.fbar button:hover { background: rgba(255,255,255,.16); }
+.fbar button.ok { background: var(--accent); }
+.fbar button.ok:hover { background: #1d4fd0; }
+.txt { user-select: text; -webkit-user-select: text; }
+.txt::selection { background: rgba(37,99,235,.35); }

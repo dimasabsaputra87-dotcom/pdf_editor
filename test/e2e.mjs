@@ -28,7 +28,7 @@ try {
   await page.waitForTimeout(200);
   await page.screenshot({ path: out + '-2.png' });
   // ubah judul: pilih lalu ganti font & size via panel
-  await page.locator('.txt', { hasText: 'Invoice' }).click();
+  await page.locator('.txt', { hasText: 'Invoice' }).dblclick();
   await page.selectOption('#p-family', 'serif');
   await page.fill('#p-size', '30'); await page.press('#p-size', 'Tab');
   // gambar: pilih dan geser, ganti
