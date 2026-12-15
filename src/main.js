@@ -5,7 +5,7 @@ import { exportPdf } from './exporter.js';
 import { GENERIC, LIB, customFonts, registerCustomFont, cssFor, registerOrigFont, origFonts, origCoverage, preloadGeneric, libLabel } from './fonts.js';
 import { sampleBox } from './sample.js';
 import { visualMatch } from './fontmatch.js';
-import { measureFont } from './compare.js';
+import { measureFont, findWordBreaks } from './compare.js';
 import { SIM_THRESHOLD, buildComparisonImage, buildPrompt, claudeUrl } from './askclaude.js';
 
 const { Util } = pdfjs;
@@ -154,6 +154,68 @@ async function buildPages() {
   }
 }
 
+/**
+ * Teks ber-letter-spacing (Tc) di PDF diekstrak pdf.js sebagai "P R A I S E": tiap huruf dipisah spasi.
+ * Kenali pola itu, buang spasi sisipan, dan hitung jarak huruf (tracking, 1/1000 em) dari lebar item asli,
+ * sehingga teks bisa diedit sebagai "PRAISE" dengan jarak huruf yang sama seperti aslinya.
+ */
+function detectTracking(o, P, d) {
+  const parts = o.str.split(/ {2,}/).map((w) => w.split(' '));
+  const toks = parts.flat();
+  if (toks.length < 3 || toks.filter((x) => [...x].length === 1).length < toks.length * 0.7) return;
+  const rec = origFonts.get(o.fontId);
+  if (!rec?.fk) return;
+  let str2 = parts.map((w) => w.join('')).join(' ');
+  let starts = null;
+  if (parts.length === 1) {
+    // spasi antar kata tidak ikut terekstrak: pulihkan dari celah di halaman
+    try {
+      const r = findWordBreaks({ canvas: P.dom.canvas, vp: P.vp, dpr: d, o, letters: [...str2].length });
+      if (r) { starts = r.starts; if (r.breaks.length) str2 = [...str2].map((c, i) => (r.breaks.includes(i) ? c + ' ' : c)).join(''); }
+    } catch (_) { /* biarkan tanpa spasi */ }
+  }
+  const chars = [...str2];
+  if (chars.some((c) => c.trim() && !rec.fk.hasGlyphForCodePoint(c.codePointAt(0)))) return;
+  let natural;
+  try { natural = (rec.fk.layout(str2).advanceWidth / rec.fk.unitsPerEm) * o.fs; } catch (_) { return; }
+  let tr = Math.round((((o.w - natural) / chars.length) / o.fs) * 1000);   // perkiraan kasar dari lebar item
+  if (starts) {
+    // pencocokan posisi tiap huruf: awal_i = (jumlah advance sebelumnya + lsb_i) + i*Tc  ->  kuadrat terkecil untuk Tc
+    try {
+      const lay = rec.fk.layout(str2), upm = rec.fk.unitsPerEm;
+      if (lay.glyphs.length === chars.length) {
+        let adv = 0, k = 0;
+        const pts = [];                                   // (indeks karakter, selisih posisi terhadap tanpa Tc)
+        lay.glyphs.forEach((g, i) => {
+          if (chars[i].trim()) pts.push([i, starts[k++] - ((adv + (g.bbox?.minX || 0)) / upm) * o.fs]);
+          adv += g.advanceWidth;
+        });
+        // regresi per kata (intersep bebas per kata: lebar spasi di font hasil perbaikan pdf.js bisa meleset)
+        const words = []; let cur = [];
+        pts.forEach((q) => { if (cur.length && q[0] - cur[cur.length - 1][0] > 1) { words.push(cur); cur = []; } cur.push(q); });
+        if (cur.length) words.push(cur);
+        let num = 0, den = 0;
+        for (const w of words) {
+          const mi = w.reduce((x, q) => x + q[0], 0) / w.length, mr = w.reduce((x, q) => x + q[1], 0) / w.length;
+          for (const q of w) { num += (q[0] - mi) * (q[1] - mr); den += (q[0] - mi) ** 2; }
+        }
+        if (den) {
+          tr = Math.round((num / den / o.fs) * 1000);
+          // galat sisa dalam kata (pt): kecil = model font + jarak huruf menjelaskan posisi huruf asli dengan baik
+          const slope = num / den; let ss = 0, cnt = 0;
+          for (const w of words) {
+            const mi = w.reduce((x, q) => x + q[0], 0) / w.length, mr = w.reduce((x, q) => x + q[1], 0) / w.length;
+            for (const q of w) { ss += (q[1] - mr - slope * (q[0] - mi)) ** 2; cnt++; }
+          }
+          o.trFit = Math.sqrt(ss / Math.max(1, cnt)) / o.fs;   // dalam em
+        }
+      }
+    } catch (_) { /* pakai perkiraan lebar */ }
+  }
+  if (tr < 15 || tr > 800) return;
+  o.strRaw = o.str; o.str = str2; o.tr = tr;
+}
+
 async function ensurePage(pi) {
   const P = S.pages[pi];
   if (!P || P.ready || P.busy) return;
@@ -172,13 +234,14 @@ async function ensurePage(pi) {
       await Promise.all(embedded.map((f) => registerOrigFont(f.id, f.bytes, f.name)));
       await preloadGeneric();
       await matchUnknownFonts(texts);
+      texts.forEach((o) => detectTracking(o, P, d));
       P.texts = texts.map((o) => {
         // pakai font asli PDF bila hampir semua hurufnya tersedia; jika tidak, font pengganti terbaik
         const useOrig = origCoverage(o.fontId, o.str) >= 0.9;
         const def = useOrig ? { family: 'orig', bold: false, italic: false } : { family: o.font.family, bold: o.font.bold, italic: o.font.italic };
         return {
           id: o.id, orig: o, str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle,
-          font: { ...def }, defFont: def, lh: null, tr: 0, mixed: null, origColor: null,
+          font: { ...def }, defFont: def, lh: null, tr: o.tr || 0, mixed: null, origColor: null,
           color: [0, 0, 0], bg: [255, 255, 255], sampled: false, changed: false, deleted: false,
         };
       });
@@ -896,7 +959,7 @@ async function buildReport() {
       if (usingOrig && !missing.length) {
         // semua huruf ada di font asli: ukur lebar string asli dengan font itu terhadap halaman (bukan sekadar anggap identik)
         try { m = measureFont({ canvas: P.dom.canvas, vp: P.vp, dpr: dpr(), t, family: css.family }); } catch (_) { m = { skipped: 'gagal mengukur' }; }
-        if (m && !m.skipped && Math.abs(m.widthRatio - 1) <= 0.03) { m.fontOk = true; m.iou = Math.max(m.iou, 0.99); } // lebar cocok: selisih piksel hanya beda renderer
+        if (m && !m.skipped && (Math.abs(m.widthRatio - 1) <= 0.03 || (o.tr && o.trFit != null && o.trFit < 0.03))) { m.fontOk = true; m.iou = Math.max(m.iou, 0.99); } // lebar cocok: selisih piksel hanya beda renderer
       } else {
         // font pengganti (atau cadangan untuk huruf yang tak ada di subset asli) vs rupa asli di halaman
         let fam = css.family;
@@ -905,6 +968,9 @@ async function buildReport() {
           usingLabel = `Font asli PDF + pengganti untuk huruf baru (${missing.join(' ')}): ${famLabel(fbOf(t).family) + variantLabel(fbOf(t))}`;
         }
         try { m = measureFont({ canvas: P.dom.canvas, vp: P.vp, dpr: dpr(), t, family: fam }); } catch (_) { m = { skipped: 'gagal mengukur' }; }
+        // teks ber-jarak huruf: skor piksel satu string tak andal (selisih kecil menggeser semua huruf); jarak huruf asli
+        // sudah dicocokkan dari posisi huruf, jadi cukup beri tahu huruf mana yang memakai font pengganti
+        if (usingOrig && o.tr && o.trFit != null && o.trFit < 0.03 && m && !m.skipped) { m.iou = Math.max(m.iou, 0.99); m.widthRatio = 1; m.fontOk = false; m.trNote = missing; }
       }
       const ok = m && !m.skipped;
       const matchedSize = ok && !usingOrig ? o.fs / m.widthRatio : null;       // ukuran agar lebar sama dengan aslinya
@@ -932,18 +998,24 @@ async function buildReport() {
         fixes.push({ label: 'Kembalikan warna asli', run: () => { t.color = t.origColor.slice(); } });
       }
       if (t.mixed) add('bad', `Gabungan potongan berukuran${t.mixed.fonts ? '/berfont' : ''} berbeda (${t.mixed.sizes.join(', ')} pt, mungkin small caps) ditulis dengan satu ukuran (${sizeRound(t.fs)} pt): tampilan tidak akan sama dengan aslinya`);
+      if (o.tr && Math.abs((t.tr || 0) - o.tr) > 15) {
+        add('warn', `Jarak huruf ${Math.round(t.tr || 0)} (asli ≈ ${o.tr})`);
+        fixes.push({ label: `Kembalikan jarak huruf asli (${o.tr})`, run: () => { t.tr = o.tr; } });
+      }
+      if (m?.trNote?.length) add('warn', `Huruf baru (${m.trNote.join(' ')}) memakai font pengganti; bentuknya bisa sedikit berbeda dari font asli`);
       // 2) kecocokan pengukuran
       let sim = null;
       if (ok) {
         sim = Math.round(m.iou * 100);
-        const dw = (m.widthRatio * t.fs) / o.fs + (((t.tr || 0) / 1000) * t.fs * [...o.str].length) / o.w - 1; // lebar string asli pada ukuran sekarang vs lebar asli
+        const dw = (m.widthRatio * t.fs) / o.fs + ((((t.tr || 0) - (o.tr || 0)) / 1000) * t.fs * [...o.str].length) / o.w - 1; // lebar string asli pada ukuran sekarang vs lebar asli
         if (Math.abs(dw) > 0.08) add('bad', `Teks asli akan ${dw > 0 ? 'lebih lebar' : 'lebih sempit'} ${Math.round(Math.abs(dw) * 100)}% dengan font ini`);
         else if (Math.abs(dw) > 0.03) add('warn', `Lebar huruf ${dw > 0 ? 'lebih lebar' : 'lebih sempit'} ${Math.round(Math.abs(dw) * 100)}% dari aslinya`);
         if (Math.abs(dw) > 0.03 && !usingOrig) fixes.push({ label: `Samakan lebar (ukuran ${sizeRound(matchedSize)} pt)`, optional: true, run: () => { t.fs = matchedSize; } });
         if (Math.abs(dw) > 0.03 && [...o.str].length > 1) {
           // alternatif: ukuran tetap, selisih lebar dibagi rata ke jarak antar huruf
           const candW = m.widthRatio * o.w * (t.fs / o.fs);                 // lebar string asli (pt) dengan font+ukuran sekarang
-          const tr = Math.round((((o.w - candW) / [...o.str].length) / t.fs) * 1000);
+          const candNoTr = candW - ((o.tr || 0) / 1000) * t.fs * [...o.str].length;
+          const tr = Math.round((((o.w - candNoTr) / [...o.str].length) / t.fs) * 1000);
           if (Math.abs(tr) <= 200) fixes.push({ label: `Samakan lebar lewat jarak huruf (${tr > 0 ? '+' : ''}${tr}), ukuran tetap`, optional: true, run: () => { t.tr = tr; } });
         }
         const wr = m.weightRatio;
@@ -1215,7 +1287,7 @@ function renderTextPanel(panel, t) {
   };
   if ($('#p-reset')) $('#p-reset').onclick = () => {
     const s = snapshot();
-    Object.assign(t, { str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle, font: { ...t.defFont }, changed: false, deleted: false, lh: null, tr: 0, mixed: null });
+    Object.assign(t, { str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle, font: { ...t.defFont }, changed: false, deleted: false, lh: null, tr: o.tr || 0, mixed: null });
     pushHistory(s); refreshSel(); renderPanel();
   };
   $('#p-del').onclick = () => {

@@ -15,6 +15,36 @@ function boxBlur(a, w, h) {
 }
 
 /**
+ * Cari batas kata pada teks ber-letter-spacing dari piksel halaman: celah antar huruf yang jauh lebih lebar
+ * daripada celah lain adalah spasi antar kata. Kembalikan indeks huruf (0-based) yang diikuti spasi, atau null
+ * bila jumlah goresan tidak sama dengan jumlah huruf (huruf menempel / tak terbaca).
+ */
+export function findWordBreaks({ canvas, vp, dpr, o, letters }) {
+  if (Math.abs(o.angle) > 0.02) return null;
+  const sc = vp.scale * dpr, px = o.fs * sc;
+  const [bx, by] = vp.convertToViewportPoint(o.x, o.y);
+  const left = Math.floor(bx * dpr) - 1, top = Math.floor(by * dpr - o.ascent * px), w = Math.ceil(o.w * sc) + 3, h = Math.ceil((o.ascent - o.descent) * px);
+  if (left < 0 || top < 0 || left + w > canvas.width || top + h > canvas.height || w < 8 || h < 4) return null;
+  const d = canvas.getContext('2d', { willReadFrequently: true }).getImageData(left, top, w, h).data;
+  const L = (i) => 0.299 * d[i * 4] + 0.587 * d[i * 4 + 1] + 0.114 * d[i * 4 + 2];
+  const bg = [L(0), L(w - 1), L((h - 1) * w), L(h * w - 1)].sort((a, b) => a - b)[1];
+  const ink = new Array(w).fill(false);
+  for (let x = 0; x < w; x++) for (let y = 0; y < h; y++) if (Math.abs(L(y * w + x) - bg) > 60) { ink[x] = true; break; }
+  const runs = [];
+  for (let x = 0; x < w; x++) if (ink[x] && (x === 0 || !ink[x - 1])) runs.push({ a: x, b: x });
+    else if (ink[x]) runs[runs.length - 1].b = x;
+  if (runs.length !== letters) return null;
+  const x0 = bx * dpr - left;
+  const starts = runs.map((r) => (r.a - x0) / sc);         // posisi awal tiap goresan huruf (pt dari titik awal teks)
+  const gaps = runs.slice(1).map((r, i) => r.a - runs[i].b - 1);
+  if (gaps.length < 2) return { breaks: [], starts };
+  const med = [...gaps].sort((a, b) => a - b)[Math.floor(gaps.length / 2)];
+  const breaks = [];
+  gaps.forEach((g, i) => { if (g > Math.max(1.8 * med, 0.2 * px)) breaks.push(i); });
+  return { breaks, starts };
+}
+
+/**
  * Render ulang string ASLI dengan font yang sedang dipakai pada ukuran asli, lalu bandingkan dengan piksel PDF.
  * @returns {{skipped?:string, widthRatio:number, weightRatio:number, iou:number}}
  */
@@ -40,6 +70,7 @@ export function measureFont({ canvas, vp, dpr, t, family }) {
   c.width = w; c.height = h;
   const ctx = c.getContext('2d', { willReadFrequently: true });
   ctx.font = `${px}px ${family}`;
+  if (o.tr) ctx.letterSpacing = (o.tr / 1000) * px + 'px';
   const cw = ctx.measureText(o.str).width;
   const widthRatio = cw / (o.w * sc);
   ctx.fillStyle = '#fff'; ctx.fillRect(0, 0, w, h);

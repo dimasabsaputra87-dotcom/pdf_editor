@@ -33,6 +33,7 @@ Teks/gambar asli yang diubah **ditutup** dengan kotak berwarna latar, lalu teks/
 - Konten lama tetap ada di balik penutup (bisa terbaca lewat copy/search); jangan dipakai sebagai redaksi data sensitif.
 - Font asli bisa dipakai ulang bila berformat TrueType atau OpenType‑CFF dan punya pemetaan Unicode. Jika tidak, editor memakai font pengganti.
 - Bila nama font tidak dikenal, rupa hurufnya dibandingkan dengan library (kemiringan, tebal, bentuk) dan dipilih yang paling mirip (tanda ≈ di panel). Untuk hasil identik, unggah file font aslinya.
+- Teks ber-letter-spacing (mis. judul kapital renggang "P R A I S E") dikenali otomatis: spasi sisipan dibuang, jarak huruf asli dihitung dari posisi huruf di halaman, dan jarak antar kata dipulihkan dari celah piksel.
 - Kerning per pasangan huruf dari PDF asli tidak ikut terbawa. Jarak huruf rata (tracking, satuan 1/1000 em) bisa diatur di panel "Jarak huruf" untuk menyamakan lebar.
 - Daftar font library dibuat oleh `node scripts/gen-fontlib.mjs` (sumber: paket @fontsource).
 - Font bawaan hanya mendukung karakter Latin (WinAnsi); karakter lain diganti `?` dan ada peringatan — unggah font kustom.
