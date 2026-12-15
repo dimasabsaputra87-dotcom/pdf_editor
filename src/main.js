@@ -6,6 +6,7 @@ import { GENERIC, LIB, customFonts, registerCustomFont, cssFor, registerOrigFont
 import { sampleBox } from './sample.js';
 import { visualMatch } from './fontmatch.js';
 import { measureFont } from './compare.js';
+import { SIM_THRESHOLD, buildComparisonImage, buildPrompt, claudeUrl } from './askclaude.js';
 
 const { Util } = pdfjs;
 const $ = (s) => document.querySelector(s);
@@ -918,10 +919,10 @@ async function buildReport() {
           const wantBold = wr < 1;
           if (t.font.bold !== wantBold) fixes.push({ label: wantBold ? 'Coba tebalkan' : 'Coba tipiskan', optional: true, run: () => setStyle(t, 'bold', wantBold) });
         }
-        if (m.iou < 0.45) add('warn', `Bentuk huruf kurang mirip (${sim}%)`);
+        if (sim < SIM_THRESHOLD) add(sim < 45 ? 'bad' : 'warn', `Kemiripan bentuk ${sim}% (di bawah ${SIM_THRESHOLD}%)`);
       }
       if (!notes.length) notes.push({ lv: 'ok', text: usingOrig ? 'Sama dengan font asli' : 'Cocok dengan aslinya' });
-      rows.push({ pi, id: t.id, str: t.str, level, notes, fixes, sim, skipped: m?.skipped, using: usingOrig ? 'Font asli PDF' : famLabel(t.font.family) + variantLabel(t.font) });
+      rows.push({ pi, id: t.id, str: t.str, level, notes, fixes, sim, m, family: css.family, skipped: m?.skipped, using: usingOrig ? 'Font asli PDF' : famLabel(t.font.family) + variantLabel(t.font) });
     }
   }
   return rows;
@@ -976,11 +977,12 @@ function renderReportPanel(panel) {
         <div class="rt"><span class="lv ${r.level}">${icon[r.level]}</span> <span class="rs">${esc(r.str.length > 38 ? r.str.slice(0, 38) + '…' : r.str)}</span></div>
         <div class="rm">${esc(r.using)}${r.sim != null ? ' · kemiripan bentuk ' + r.sim + '%' : ''}${r.skipped ? ' · tidak diukur (' + esc(r.skipped) + ')' : ''}</div>
         ${r.notes.map((n) => `<div class="rn ${n.lv}">${esc(n.text)}</div>`).join('')}
-        ${r.fixes.length ? `<div class="rf">${r.fixes.map((f, j) => `<button class="btn sm" data-i="${i}" data-j="${j}">${esc(f.label)}</button>`).join('')}</div>` : ''}
+        ${r.fixes.length || (r.sim != null && r.sim < SIM_THRESHOLD) ? `<div class="rf">${r.fixes.map((f, j) => `<button class="btn sm" data-i="${i}" data-j="${j}">${esc(f.label)}</button>`).join('')}${r.sim != null && r.sim < SIM_THRESHOLD ? `<button class="btn sm ask" data-ask="${i}">🤖 Tanya Claude</button>` : ''}</div>` : ''}
       </li>`).join('')}</ul>
     ${fixable.length ? '<button id="r-all" class="btn primary wide">Terapkan semua perbaikan</button>' : ''}
     <button id="r-again" class="btn wide">Periksa ulang</button>
     <button id="r-close" class="btn wide">Tutup laporan</button>
+    <div class="hint small">Teks dengan kemiripan bentuk di bawah ${SIM_THRESHOLD}% mendapat tombol <b>🤖 Tanya Claude</b> (gambar perbandingan + prompt siap ditempel; tidak ada yang dikirim otomatis).</div>
     <div class="hint small">Pengukuran: teks asli dirender ulang dengan font yang dipakai pada ukuran aslinya, lalu dibandingkan dengan piksel PDF (lebar, ketebalan goresan, bentuk). Klik sebuah baris untuk memilih teksnya.</div>`;
   panel.querySelectorAll('li[data-i]').forEach((li) => li.addEventListener('click', (e) => {
     if (e.target.closest('button')) return;
@@ -988,10 +990,68 @@ function renderReportPanel(panel) {
     select({ pi: r.pi, kind: 'text', id: r.id });
     S.pages[r.pi].nodes.get(`text:${r.id}`)?.node.scrollIntoView({ block: 'center', behavior: 'smooth' });
   }));
+  panel.querySelectorAll('button[data-ask]').forEach((b) => b.addEventListener('click', () => openAskDialog(rows[+b.dataset.ask])));
   panel.querySelectorAll('button[data-j]').forEach((b) => b.addEventListener('click', () => { const r = rows[+b.dataset.i]; applyFixes(r.fixes[+b.dataset.j], r); }));
   if ($('#r-all')) $('#r-all').onclick = () => applyFixes(null);
   $('#r-again').onclick = () => runComparison();
   $('#r-close').onclick = closeReport;
+}
+
+// ---------------------------------------------------------------- tanya Claude (gambar + prompt, ditempel pengguna sendiri)
+async function openAskDialog(row) {
+  const t = S.pages[row.pi].texts.find((x) => x.id === row.id);
+  if (!t) return;
+  document.querySelector('#ask')?.remove();
+  const dlg = el('div', 'askback');
+  dlg.id = 'ask';
+  dlg.innerHTML = `
+    <div class="askbox" role="dialog" aria-label="Tanya Claude">
+      <div class="askhead"><b>Tanya Claude</b><button class="btn sm" data-a="close">✕</button></div>
+      <div class="askbody">
+        <div class="askimg"><div class="hint">Menyiapkan gambar…</div></div>
+        <label>Prompt (boleh diedit)<textarea id="ask-prompt" rows="12" spellcheck="false"></textarea></label>
+        <div class="askbtns">
+          <button class="btn primary" data-a="open" disabled>Buka Claude (salin gambar)</button>
+          <button class="btn" data-a="img" disabled>Salin gambar</button>
+          <button class="btn" data-a="prompt">Salin prompt</button>
+          <button class="btn" data-a="dl" disabled>Unduh gambar</button>
+        </div>
+        <div id="ask-msg" class="hint small">Gambar dan teks hanya disiapkan di sini. Kamu sendiri yang menempelnya ke Claude; tidak ada yang terkirim otomatis.</div>
+      </div>
+    </div>`;
+  document.body.appendChild(dlg);
+  const prompt = buildPrompt(row, t);
+  dlg.querySelector('#ask-prompt').value = prompt;
+  const msg = (m, kind) => { const e = dlg.querySelector('#ask-msg'); e.textContent = m; e.className = 'hint small ' + (kind || ''); };
+  let img = null;
+  const close = () => { dlg.remove(); if (img) URL.revokeObjectURL(img.url); };
+  try {
+    const css = fontCss(t); await css.load();
+    img = await buildComparisonImage({ pdfPage: S.pages[row.pi].pdfPage, t, family: css.family });
+    dlg.querySelector('.askimg').innerHTML = `<img alt="Perbandingan asli dan hasil edit" src="${img.url}">`;
+    dlg.querySelectorAll('button[disabled]').forEach((b) => (b.disabled = false));
+  } catch (e) { console.error(e); msg('Gagal membuat gambar: ' + e.message, 'err'); }
+  const curPrompt = () => dlg.querySelector('#ask-prompt').value;
+  const copyImg = (blobOrPromise) => navigator.clipboard.write([new ClipboardItem({ 'image/png': blobOrPromise })]);
+  dlg.addEventListener('click', async (e) => {
+    const a = e.target.closest('[data-a]')?.dataset.a;
+    if (e.target === dlg || a === 'close') return close();
+    if (!a || !img) { if (a === 'prompt') { await navigator.clipboard.writeText(curPrompt()); msg('Prompt disalin.', 'ok'); } return; }
+    try {
+      if (a === 'prompt') { await navigator.clipboard.writeText(curPrompt()); msg('Prompt disalin.', 'ok'); }
+      else if (a === 'img') { await copyImg(img.blob); msg('Gambar disalin. Tekan Ctrl+V di kolom chat Claude.', 'ok'); }
+      else if (a === 'dl') {
+        const l = document.createElement('a'); l.href = img.url; l.download = 'perbandingan-font.png'; document.body.appendChild(l); l.click(); l.remove();
+      } else if (a === 'open') {
+        const w = window.open('about:blank', '_blank'); // dibuka dalam klik agar tidak diblokir
+        let copied = true;
+        try { await copyImg(img.blob); } catch { copied = false; }
+        const url = claudeUrl(curPrompt());
+        if (w) w.location.href = url; else window.open(url, '_blank');
+        msg(copied ? 'Claude dibuka dengan prompt terisi. Tekan Ctrl+V di kolom chat untuk menempel gambar.' : 'Claude dibuka dengan prompt terisi. Gambar tidak bisa disalin otomatis: pakai “Unduh gambar” lalu seret ke chat.', copied ? 'ok' : 'warn');
+      }
+    } catch (err) { msg('Gagal: ' + err.message + ' — gunakan “Unduh gambar”.', 'err'); }
+  });
 }
 
 // ---------------------------------------------------------------- panel
