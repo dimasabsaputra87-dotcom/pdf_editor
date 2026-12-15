@@ -5,6 +5,7 @@ import { exportPdf } from './exporter.js';
 import { GENERIC, LIB, customFonts, registerCustomFont, cssFor, registerOrigFont, origFonts, origCoverage, preloadGeneric, libLabel } from './fonts.js';
 import { sampleBox } from './sample.js';
 import { visualMatch } from './fontmatch.js';
+import { measureFont } from './compare.js';
 
 const { Util } = pdfjs;
 const $ = (s) => document.querySelector(s);
@@ -17,7 +18,7 @@ const r1 = (v) => Math.round(v * 10) / 10;
 // ---------------------------------------------------------------- state
 const S = {
   name: 'dokumen.pdf', bytes: null, pdf: null,
-  pages: [], scale: 1, sel: null, multi: [], mode: null,
+  pages: [], scale: 1, sel: null, multi: [], report: null, mode: null,
   assets: new Map(), history: [], future: [], visible: new Map(), curPage: 0, seq: 0,
 };
 window.__S = S; // untuk debugging / test
@@ -68,7 +69,7 @@ function syncButtons() {
   const has = !!S.pdf;
   $('#btn-undo').disabled = !S.history.length;
   $('#btn-redo').disabled = !S.future.length;
-  for (const id of ['#btn-save', '#btn-add-text', '#btn-add-image', '#zoom-in', '#zoom-out']) $(id).disabled = !has;
+  for (const id of ['#btn-save', '#btn-check', '#btn-add-text', '#btn-add-image', '#zoom-in', '#zoom-out']) $(id).disabled = !has;
   $('#zoom-label').textContent = Math.round(S.scale * 100) + '%';
 }
 
@@ -176,7 +177,7 @@ async function ensurePage(pi) {
         const def = useOrig ? { family: 'orig', bold: false, italic: false } : { family: o.font.family, bold: o.font.bold, italic: o.font.italic };
         return {
           id: o.id, orig: o, str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle,
-          font: { ...def }, defFont: def, lh: null,
+          font: { ...def }, defFont: def, lh: null, origColor: null,
           color: [0, 0, 0], bg: [255, 255, 255], sampled: false, changed: false, deleted: false,
         };
       });
@@ -224,6 +225,7 @@ function buildOverlay(pi) {
   for (const t of P.texts) mountText(pi, t, 'text');
   for (const a of P.added) a.type === 'text' ? mountText(pi, a, 'added') : mountAdded(pi, a);
   if (S.sel && S.sel.pi === pi) markSelected();
+  if (S.report) decorateReport();
 }
 
 function pdfPoint(P, ev) {
@@ -388,7 +390,7 @@ function ensureSampled(pi, t) {
     o.y + Math.sin(o.angle) * lx + Math.cos(o.angle) * ly));
   const xs = corners.map((c) => c[0] * d), ys = corners.map((c) => c[1] * d);
   const res = sampleBox(P.dom.canvas, Math.min(...xs), Math.min(...ys), Math.max(...xs) - Math.min(...xs), Math.max(...ys) - Math.min(...ys));
-  if (res) { t.bg = res.bg; t.color = res.fg; }
+  if (res) { t.bg = res.bg; t.color = res.fg; t.origColor = res.fg.slice(); }
   t.sampled = true;
 }
 
@@ -851,6 +853,147 @@ function removeAdded(pi, id) {
   if (S.sel?.id === id) { S.sel = null; renderPanel(); }
 }
 
+// ---------------------------------------------------------------- bandingkan font dengan aslinya
+const LV = { ok: 0, warn: 1, bad: 2 };
+const worst = (a, b) => (LV[a] >= LV[b] ? a : b);
+const sizeRound = (v) => Math.round(v * 10) / 10;
+
+async function buildReport() {
+  const rows = [];
+  for (let pi = 0; pi < S.pages.length; pi++) {
+    const P = S.pages[pi];
+    if (!P?.ready) continue;
+    for (const t of P.texts) {
+      if (!t.changed || t.deleted || !t.orig) continue;
+      ensureSampled(pi, t);
+      const css = fontCss(t);
+      await css.load();
+      const o = t.orig;
+      const notes = [], fixes = [];
+      let level = 'ok';
+      const add = (lv, text) => { notes.push({ lv, text }); level = worst(level, lv); };
+      const usingOrig = t.font.family === 'orig';
+      const custom = customFonts.has(t.font.family);
+
+      // rupa font yang dipakai vs piksel asli (diukur pada ukuran asli)
+      let m = null;
+      try { m = measureFont({ canvas: P.dom.canvas, vp: P.vp, dpr: dpr(), t, family: css.family }); } catch (_) { m = { skipped: 'gagal mengukur' }; }
+      const ok = m && !m.skipped;
+      const matchedSize = ok ? o.fs / m.widthRatio : null;       // ukuran agar lebar sama dengan aslinya
+      const sizeIsMatched = ok && Math.abs(t.fs - matchedSize) < 0.2;
+
+      // 0) font diganti dari pilihan awal
+      const d = t.defFont;
+      if (t.font.family !== d.family || (!usingOrig && !custom && (t.font.bold !== d.bold || t.font.italic !== d.italic))) {
+        const label = d.family === 'orig' ? 'font asli PDF' : famLabel(d.family) + variantLabel(d);
+        add('warn', 'Font diganti dari pilihan awal');
+        fixes.push({ label: `Kembalikan font awal (${label})`, first: true, run: () => { t.font = { ...d }; } });
+      }
+      // 1) atribut yang diubah dibanding aslinya
+      if (Math.abs(t.fs - o.fs) > 0.15 && !sizeIsMatched) {
+        add('warn', `Ukuran ${sizeRound(t.fs)} pt (asli ${sizeRound(o.fs)} pt)`);
+        fixes.push({ label: `Kembalikan ukuran ${sizeRound(o.fs)} pt`, run: () => { t.fs = o.fs; } });
+      }
+      const nowBold = usingOrig ? o.font.bold : t.font.bold, nowItalic = usingOrig ? o.font.italic : t.font.italic;
+      if (!custom) {
+        if (nowBold !== o.font.bold) { add('warn', nowBold ? 'Lebih tebal dari aslinya' : 'Lebih tipis dari aslinya'); fixes.push({ label: nowBold ? 'Hilangkan tebal' : 'Jadikan tebal', run: () => setStyle(t, 'bold', o.font.bold) }); }
+        if (nowItalic !== o.font.italic) { add('warn', nowItalic ? 'Miring, padahal aslinya tegak' : 'Tegak, padahal aslinya miring'); fixes.push({ label: nowItalic ? 'Hilangkan miring' : 'Jadikan miring', run: () => setStyle(t, 'italic', o.font.italic) }); }
+      }
+      if (t.origColor && Math.hypot(t.color[0] - t.origColor[0], t.color[1] - t.origColor[1], t.color[2] - t.origColor[2]) > 50) {
+        add('warn', 'Warna teks berbeda dari aslinya');
+        fixes.push({ label: 'Kembalikan warna asli', run: () => { t.color = t.origColor.slice(); } });
+      }
+      // 2) kecocokan pengukuran
+      let sim = null;
+      if (ok) {
+        sim = Math.round(m.iou * 100);
+        const dw = (m.widthRatio * t.fs) / o.fs - 1; // lebar string asli pada ukuran sekarang vs lebar asli
+        if (Math.abs(dw) > 0.08) add('bad', `Teks asli akan ${dw > 0 ? 'lebih lebar' : 'lebih sempit'} ${Math.round(Math.abs(dw) * 100)}% dengan font ini`);
+        else if (Math.abs(dw) > 0.03) add('warn', `Lebar huruf ${dw > 0 ? 'lebih lebar' : 'lebih sempit'} ${Math.round(Math.abs(dw) * 100)}% dari aslinya`);
+        if (Math.abs(dw) > 0.03 && !usingOrig) fixes.push({ label: `Samakan lebar (ukuran ${sizeRound(matchedSize)} pt)`, optional: true, run: () => { t.fs = matchedSize; } });
+        const wr = m.weightRatio;
+        if (wr > 1.4 || wr < 0.7) add('bad', wr > 1 ? `Goresan ±${Math.round((wr - 1) * 100)}% lebih tebal dari aslinya` : `Goresan ±${Math.round((1 - wr) * 100)}% lebih tipis dari aslinya`);
+        else if (wr > 1.18 || wr < 0.85) add('warn', wr > 1 ? `Goresan sedikit lebih tebal (±${Math.round((wr - 1) * 100)}%)` : `Goresan sedikit lebih tipis (±${Math.round((1 - wr) * 100)}%)`);
+        if ((wr > 1.18 || wr < 0.85) && !usingOrig && !custom) {
+          const wantBold = wr < 1;
+          if (t.font.bold !== wantBold) fixes.push({ label: wantBold ? 'Coba tebalkan' : 'Coba tipiskan', optional: true, run: () => setStyle(t, 'bold', wantBold) });
+        }
+        if (m.iou < 0.45) add('warn', `Bentuk huruf kurang mirip (${sim}%)`);
+      }
+      if (!notes.length) notes.push({ lv: 'ok', text: usingOrig ? 'Sama dengan font asli' : 'Cocok dengan aslinya' });
+      rows.push({ pi, id: t.id, str: t.str, level, notes, fixes, sim, skipped: m?.skipped, using: usingOrig ? 'Font asli PDF' : famLabel(t.font.family) + variantLabel(t.font) });
+    }
+  }
+  return rows;
+}
+// ubah bold/italic; bila sedang memakai font asli PDF, pindah ke font cadangannya dulu
+function setStyle(t, key, val) {
+  if (t.font.family === 'orig') t.font = { ...fbOf(t) };
+  t.font[key] = val;
+}
+async function runComparison({ open = true } = {}) {
+  S.report = await buildReport();
+  decorateReport();
+  if (open) { S.sel = null; S.multi = []; markSelected(); renderPanel(); }
+  return S.report;
+}
+function decorateReport() {
+  document.querySelectorAll('.cmp-ok,.cmp-warn,.cmp-bad').forEach((n) => n.classList.remove('cmp-ok', 'cmp-warn', 'cmp-bad'));
+  for (const r of S.report || []) S.pages[r.pi]?.nodes.get(`text:${r.id}`)?.node.classList.add('cmp-' + r.level);
+}
+function closeReport() { S.report = null; decorateReport(); renderPanel(); }
+// Terapkan satu perbaikan (f) atau semua yang bukan opsional (bertahap, karena satu perbaikan bisa mengubah hasil ukur).
+async function applyFixes(f, row) {
+  const snap = snapshot();
+  const touched = (r, fn) => { const t = S.pages[r.pi].texts.find((x) => x.id === r.id); if (t) { fn(); t.changed = true; applyText(r.pi, t, 'text'); } };
+  if (f) touched(row, f.run);
+  else {
+    for (let round = 0; round < 3; round++) {
+      const rows = (await buildReport()).filter((r) => r.fixes.some((x) => !x.optional));
+      if (!rows.length) break;
+      for (const r of rows) {
+        const list = r.fixes.filter((x) => !x.optional);
+        const first = list.find((x) => x.first);
+        for (const x of first ? [first] : list) touched(r, x.run);
+      }
+    }
+  }
+  pushHistory(snap);
+  await runComparison({ open: false });
+  renderPanel();
+}
+function renderReportPanel(panel) {
+  const rows = S.report;
+  const icon = { ok: '✓', warn: '⚠', bad: '✖' };
+  const counts = { ok: 0, warn: 0, bad: 0 };
+  rows.forEach((r) => counts[r.level]++);
+  const fixable = rows.filter((r) => r.fixes.some((f) => !f.optional) && r.level !== 'ok');
+  panel.innerHTML = `
+    <h3>Perbandingan dengan aslinya</h3>
+    ${rows.length ? `<div class="hint"><b>${rows.length}</b> teks diedit: <span class="lv ok">✓ ${counts.ok}</span> <span class="lv warn">⚠ ${counts.warn}</span> <span class="lv bad">✖ ${counts.bad}</span></div>` : '<div class="hint">Belum ada teks yang diedit.</div>'}
+    <ul class="rep">${rows.map((r, i) => `
+      <li class="lv-${r.level}" data-i="${i}">
+        <div class="rt"><span class="lv ${r.level}">${icon[r.level]}</span> <span class="rs">${esc(r.str.length > 38 ? r.str.slice(0, 38) + '…' : r.str)}</span></div>
+        <div class="rm">${esc(r.using)}${r.sim != null ? ' · kemiripan bentuk ' + r.sim + '%' : ''}${r.skipped ? ' · tidak diukur (' + esc(r.skipped) + ')' : ''}</div>
+        ${r.notes.map((n) => `<div class="rn ${n.lv}">${esc(n.text)}</div>`).join('')}
+        ${r.fixes.length ? `<div class="rf">${r.fixes.map((f, j) => `<button class="btn sm" data-i="${i}" data-j="${j}">${esc(f.label)}</button>`).join('')}</div>` : ''}
+      </li>`).join('')}</ul>
+    ${fixable.length ? '<button id="r-all" class="btn primary wide">Terapkan semua perbaikan</button>' : ''}
+    <button id="r-again" class="btn wide">Periksa ulang</button>
+    <button id="r-close" class="btn wide">Tutup laporan</button>
+    <div class="hint small">Pengukuran: teks asli dirender ulang dengan font yang dipakai pada ukuran aslinya, lalu dibandingkan dengan piksel PDF (lebar, ketebalan goresan, bentuk). Klik sebuah baris untuk memilih teksnya.</div>`;
+  panel.querySelectorAll('li[data-i]').forEach((li) => li.addEventListener('click', (e) => {
+    if (e.target.closest('button')) return;
+    const r = rows[+li.dataset.i];
+    select({ pi: r.pi, kind: 'text', id: r.id });
+    S.pages[r.pi].nodes.get(`text:${r.id}`)?.node.scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }));
+  panel.querySelectorAll('button[data-j]').forEach((b) => b.addEventListener('click', () => { const r = rows[+b.dataset.i]; applyFixes(r.fixes[+b.dataset.j], r); }));
+  if ($('#r-all')) $('#r-all').onclick = () => applyFixes(null);
+  $('#r-again').onclick = () => runComparison();
+  $('#r-close').onclick = closeReport;
+}
+
 // ---------------------------------------------------------------- panel
 function renderPanel(soft) {
   updateToolbar();
@@ -859,7 +1002,7 @@ function renderPanel(soft) {
   if (!S.pdf) { panel.innerHTML = '<div class="hint">Buka PDF untuk mulai.</div>'; return; }
   if (S.multi.length >= 2) return renderMultiPanel(panel);
   const it = getSel();
-  if (!it) return renderDocPanel(panel);
+  if (!it) return S.report ? renderReportPanel(panel) : renderDocPanel(panel);
   if (!isImg(it)) return renderTextPanel(panel, it);
   renderImagePanel(panel, it);
 }
@@ -1043,7 +1186,7 @@ function renderImagePanel(panel, im) {
 async function save() {
   try {
     status('Menyimpan…');
-    // pastikan semua halaman terekstrak agar tidak ada yang terlewat
+    const rep = await runComparison({ open: false }); // periksa kesamaan font sebelum menyimpan
     const { bytes, warnings } = await exportPdf(S.bytes, S.pages.map((P) => P && { texts: P.texts, images: P.images, added: P.added }), S.assets);
     const blob = new Blob([bytes], { type: 'application/pdf' });
     const a = document.createElement('a');
@@ -1051,7 +1194,12 @@ async function save() {
     a.download = S.name.replace(/\.pdf$/i, '') + '-edited.pdf';
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 5000);
-    status(warnings.length ? `Tersimpan. Karakter tak didukung font (diganti “?”): ${warnings.join(' ')} — unggah font kustom.` : 'PDF tersimpan', warnings.length ? 'warn' : 'ok');
+    const diff = rep.filter((r) => r.level !== 'ok').length;
+    const msgs = ['PDF tersimpan'];
+    if (diff) msgs.push(`${diff} teks masih berbeda dari aslinya (lihat panel Perbandingan)`);
+    if (warnings.length) msgs.push(`karakter tak didukung font diganti “?”: ${warnings.join(' ')}`);
+    status(msgs.join(' · '), diff || warnings.length ? 'warn' : 'ok');
+    if (diff && !S.sel && !S.multi.length) renderPanel();
   } catch (e) {
     console.error(e);
     status('Gagal menyimpan: ' + e.message, 'err');
@@ -1065,6 +1213,7 @@ $('#file-pdf').onchange = (e) => e.target.files[0] && openPdf(e.target.files[0])
 $('#btn-undo').onclick = undo;
 $('#btn-redo').onclick = redo;
 $('#btn-save').onclick = save;
+$('#btn-check').onclick = async () => { status('Membandingkan…'); const r = await runComparison(); status(r.length ? '' : 'Belum ada teks yang diedit', r.length ? '' : 'warn'); };
 $('#btn-add-text').onclick = () => setMode(S.mode === 'text' ? null : 'text');
 $('#btn-add-image').onclick = () => $('#file-image').click();
 $('#file-image').onchange = (e) => { if (e.target.files[0]) addImageFile(e.target.files[0]); e.target.value = ''; };
