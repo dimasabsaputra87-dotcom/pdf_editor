@@ -46,7 +46,7 @@ export function matchFont(rawName, fontObj, styleFamily) {
   }
   if (!family) {
     const mono = fontObj?.isMonospace || has(/mono|consolas|menlo|typewriter|lucidaconsole|code/);
-    const serif = fontObj?.isSerifFont || has(/serif(?!.*sans)|garamond|minion|palatino|bookman|century|baskerville|didot|caslon|roman|charter|georgia/);
+    const serif = fontObj?.isSerifFont || has(/serif(?!.*sans)|garamond|minion|palatino|palladio|pagella|bookantiqua|bookman|century|schoolbook|baskerville|didot|bodoni|caslon|roman|charter|georgia|sabon|bembo|utopia|plantin|janson|scala|warnock|perpetua|goudy|constantia|cambria|caladea|nimbus|lucidabright|stix|gentium|crimson|lora|merriweather|playfair|antiqua|serif/);
     family = mono ? 'mono' : serif && !has(/sans|verdana|tahoma|segoe|trebuchet/) ? 'serif' : 'sans';
     why = 'perkiraan dari bentuk font (' + (family === 'mono' ? 'monospace' : family === 'serif' ? 'serif' : 'sans-serif') + ')';
   }
@@ -87,11 +87,12 @@ export async function registerOrigFont(id, bytes, name) {
   try {
     const fk = fontkit.create(bytes);
     rec.fk = fk;
-    // pdf-lib hanya bisa menanam outline TrueType (glyf) dengan benar
-    rec.usable = !!fk.directory?.tables?.glyf;
+    // outline TrueType (glyf) atau OpenType-CFF bisa ditanam ulang di PDF
+    rec.usable = !!(fk.directory?.tables?.glyf || fk.directory?.tables?.['CFF ']);
     const face = new FontFace(rec.css, bytes.slice().buffer);
     await face.load();
     document.fonts.add(face);
+    rec.loaded = true;
   } catch (e) {
     rec.usable = false;
   }

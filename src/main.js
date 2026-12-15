@@ -4,6 +4,7 @@ import { loadPdf, extractText, extractImages } from './extract.js';
 import { exportPdf } from './exporter.js';
 import { GENERIC, LIB, customFonts, registerCustomFont, cssFor, registerOrigFont, origFonts, origCoverage, preloadGeneric, libLabel } from './fonts.js';
 import { sampleBox } from './sample.js';
+import { visualMatch } from './fontmatch.js';
 
 const { Util } = pdfjs;
 const $ = (s) => document.querySelector(s);
@@ -169,6 +170,7 @@ async function ensurePage(pi) {
       const [{ items: texts, embedded }, images] = await ext;
       await Promise.all(embedded.map((f) => registerOrigFont(f.id, f.bytes, f.name)));
       await preloadGeneric();
+      await matchUnknownFonts(texts);
       P.texts = texts.map((o) => {
         // pakai font asli PDF bila hampir semua hurufnya tersedia; jika tidak, font pengganti terbaik
         const useOrig = origCoverage(o.fontId, o.str) >= 0.9;
@@ -191,6 +193,27 @@ async function ensurePage(pi) {
   } catch (e) {
     console.error(e);
   } finally { P.busy = false; }
+}
+
+// Font yang namanya tidak dikenal: cocokkan rupa hurufnya dengan library (sekali per font).
+const visualCache = new Map();
+async function matchUnknownFonts(texts) {
+  const byFont = new Map();
+  for (const o of texts) {
+    if (o.font.exact || !origFonts.get(o.fontId)?.loaded) continue;
+    if (!byFont.has(o.fontId)) byFont.set(o.fontId, []);
+    byFont.get(o.fontId).push(o);
+  }
+  for (const [id, list] of byFont) {
+    if (!visualCache.has(id)) {
+      const sample = list.map((x) => x.str).sort((a, b) => b.length - a.length)[0];
+      visualCache.set(id, await visualMatch(origFonts.get(id).css, sample, list[0].font.bold, list[0].font.italic).catch(() => null));
+    }
+    const m = visualCache.get(id);
+    if (m && m.iou > 0.3) {
+      for (const o of list) { o.font.family = m.id; o.font.bold = m.bold; o.font.italic = m.italic; o.font.why = `dicocokkan secara visual (kemiripan ${Math.round(m.iou * 100)}%)`; }
+    }
+  }
 }
 
 // ---------------------------------------------------------------- overlay
