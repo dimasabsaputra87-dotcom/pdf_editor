@@ -324,7 +324,7 @@ function applyText(pi, t, kind, typing = false) {
 
   Object.assign(node.style, {
     fontFamily: css.family, fontWeight: css.weight, fontStyle: css.style,
-    fontSize: px + 'px', lineHeight: H + 'px', minHeight: H + 'px',
+    fontSize: px + 'px', lineHeight: H + 'px', minHeight: H + 'px', letterSpacing: t.tr ? (t.tr / 1000) * px + 'px' : 'normal',
     minWidth: t.orig && !t.changed ? t.orig.w * P.vp.scale + 'px' : '4px',
     transform: `translate(${m[4]}px, ${m[5] - bo}px) rotate(${ang}rad)`,
     color: visible ? toHex(t.color) : 'transparent',
@@ -924,10 +924,16 @@ async function buildReport() {
       let sim = null;
       if (ok) {
         sim = Math.round(m.iou * 100);
-        const dw = usingOrig ? 0 : (m.widthRatio * t.fs) / o.fs - 1; // lebar string asli pada ukuran sekarang vs lebar asli
+        const dw = usingOrig ? 0 : (m.widthRatio * t.fs) / o.fs + (((t.tr || 0) / 1000) * t.fs * [...o.str].length) / o.w - 1; // lebar string asli pada ukuran sekarang vs lebar asli
         if (Math.abs(dw) > 0.08) add('bad', `Teks asli akan ${dw > 0 ? 'lebih lebar' : 'lebih sempit'} ${Math.round(Math.abs(dw) * 100)}% dengan font ini`);
         else if (Math.abs(dw) > 0.03) add('warn', `Lebar huruf ${dw > 0 ? 'lebih lebar' : 'lebih sempit'} ${Math.round(Math.abs(dw) * 100)}% dari aslinya`);
         if (Math.abs(dw) > 0.03 && !usingOrig) fixes.push({ label: `Samakan lebar (ukuran ${sizeRound(matchedSize)} pt)`, optional: true, run: () => { t.fs = matchedSize; } });
+        if (Math.abs(dw) > 0.03 && !usingOrig && [...o.str].length > 1) {
+          // alternatif: ukuran tetap, selisih lebar dibagi rata ke jarak antar huruf
+          const candW = m.widthRatio * o.w * (t.fs / o.fs);                 // lebar string asli (pt) dengan font+ukuran sekarang
+          const tr = Math.round((((o.w - candW) / [...o.str].length) / t.fs) * 1000);
+          if (Math.abs(tr) <= 200) fixes.push({ label: `Samakan lebar lewat jarak huruf (${tr > 0 ? '+' : ''}${tr}), ukuran tetap`, optional: true, run: () => { t.tr = tr; } });
+        }
         const wr = m.weightRatio;
         if (wr > 1.4 || wr < 0.7) add('bad', wr > 1 ? `Goresan ±${Math.round((wr - 1) * 100)}% lebih tebal dari aslinya` : `Goresan ±${Math.round((1 - wr) * 100)}% lebih tipis dari aslinya`);
         else if (wr > 1.18 || wr < 0.85) add('warn', wr > 1 ? `Goresan sedikit lebih tebal (±${Math.round((wr - 1) * 100)}%)` : `Goresan sedikit lebih tipis (±${Math.round((1 - wr) * 100)}%)`);
@@ -1142,6 +1148,10 @@ function renderTextPanel(panel, t) {
       <label class="inline">Ukuran <input id="p-size" type="number" min="1" max="400" step="0.5" value="${r1(t.fs)}"></label>
     </div>
     <div class="row">
+      <label class="inline" title="Jarak antar huruf (tracking), satuan 1/1000 em seperti di InDesign/Illustrator. Positif = lebih renggang, negatif = lebih rapat.">Jarak huruf <input id="p-track" type="number" min="-200" max="1000" step="5" value="${Math.round(t.tr || 0)}"></label>
+      <button id="p-track0" class="btn">Reset</button>
+    </div>
+    <div class="row">
       <label class="inline">Warna teks <input id="p-color" type="color" value="${toHex(t.color)}"></label>
       ${o ? `<label class="inline" title="Warna kotak penutup teks asli">Latar <input id="p-bg" type="color" value="${toHex(t.bg)}"></label>` : ''}
     </div>
@@ -1163,6 +1173,8 @@ function renderTextPanel(panel, t) {
   $('#p-bold').onclick = flip('bold');
   $('#p-italic').onclick = flip('italic');
   $('#p-size').onchange = (e) => mut(() => { t.fs = Math.max(1, +e.target.value || t.fs); })();
+  $('#p-track').onchange = (e) => mut(() => { t.tr = Math.max(-200, Math.min(1000, +e.target.value || 0)); })();
+  $('#p-track0').onclick = mut(() => { t.tr = 0; });
   $('#p-color').oninput = (e) => { t.color = fromHex(e.target.value); t.changed = true; refreshSel(true); };
   $('#p-color').onchange = () => pushHistory(S._cs);
   $('#p-color').onfocus = () => { S._cs = snapshot(); };
@@ -1191,7 +1203,7 @@ function renderTextPanel(panel, t) {
   };
   if ($('#p-reset')) $('#p-reset').onclick = () => {
     const s = snapshot();
-    Object.assign(t, { str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle, font: { ...t.defFont }, changed: false, deleted: false, lh: null });
+    Object.assign(t, { str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle, font: { ...t.defFont }, changed: false, deleted: false, lh: null, tr: 0 });
     pushHistory(s); refreshSel(); renderPanel();
   };
   $('#p-del').onclick = () => {

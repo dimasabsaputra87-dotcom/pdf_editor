@@ -18,10 +18,11 @@ async function renderRegion(pdfPage, box) {
 }
 
 /** Render teks dengan font yang dipakai (sama dengan pratinjau/ekspor). */
-function renderText(str, family, px, color, bg, lh) {
+function renderText(str, family, px, color, bg, lh, tr = 0) {
   const lines = str.split('\n');
   const m = document.createElement('canvas').getContext('2d');
   m.font = `${px}px ${family}`;
+  if (tr) m.letterSpacing = (tr / 1000) * px + 'px';
   const w = Math.ceil(Math.max(...lines.map((l) => m.measureText(l).width))) + 2 * 14;
   const lineH = lh || px * 1.25;
   const h = Math.ceil(lineH * lines.length + px * 0.5);
@@ -30,6 +31,7 @@ function renderText(str, family, px, color, bg, lh) {
   const ctx = c.getContext('2d');
   ctx.fillStyle = `rgb(${bg.join(',')})`; ctx.fillRect(0, 0, c.width, c.height);
   ctx.fillStyle = `rgb(${color.join(',')})`; ctx.font = `${px}px ${family}`; ctx.textBaseline = 'alphabetic';
+  if (tr) ctx.letterSpacing = (tr / 1000) * px + 'px';
   lines.forEach((l, i) => ctx.fillText(l, 14, px * 0.95 + i * lineH));
   return c;
 }
@@ -44,7 +46,7 @@ export async function buildComparisonImage({ pdfPage, t, family }) {
     { label: 'ASLI (dari PDF)', c: crop },
     { label: 'FONT YANG DIPAKAI SEKARANG, teks yang sama dengan aslinya', c: renderText(o.str, family, px, t.origColor || t.color, t.bg) },
   ];
-  if (t.str !== o.str) panels.push({ label: 'HASIL EDIT (ukuran sekarang)', c: renderText(t.str, family, t.fs * SCALE, t.color, t.bg, t.lh ? t.lh * SCALE : 0) });
+  if (t.str !== o.str) panels.push({ label: 'HASIL EDIT (ukuran sekarang)', c: renderText(t.str, family, t.fs * SCALE, t.color, t.bg, t.lh ? t.lh * SCALE : 0, t.tr || 0) });
 
   const labelH = 34, gap = 22, margin = 24;
   const W = Math.max(...panels.map((p) => p.c.width)) + margin * 2;
@@ -85,7 +87,7 @@ export function buildPrompt(row, t) {
     `Font yang saya pakai sekarang: ${row.using}, ukuran ${Math.round(t.fs * 10) / 10} pt`,
     `Hasil pengukuran otomatis editor: ${metr.join('; ') || 'tidak tersedia'} (target kemiripan bentuk ≥ ${SIM_THRESHOLD}%)`,
     '',
-    'Pengaturan yang tersedia di editor saya: pilih font (Helvetica/Arial, Times, Courier, atau font bawaan seperti Roboto, Open Sans, Lato, Montserrat, Poppins, Inter, Carlito, Caladea, Gelasio, EB Garamond, Libre Baskerville, Lora, PT Serif, Crimson Text, dll.), unggah file font sendiri (.ttf/.otf/.woff), ukuran (pt), tebal, miring, dan warna. Editor TIDAK punya pengaturan jarak antar huruf.',
+    `Pengaturan yang tersedia di editor saya: pilih font (Helvetica/Arial, Times, Courier, atau font bawaan seperti Roboto, Open Sans, Lato, Montserrat, Poppins, Inter, Carlito, Caladea, Gelasio, EB Garamond, Libre Baskerville, Lora, PT Serif, Crimson Text, dll.), unggah file font sendiri (.ttf/.otf/.woff), ukuran (pt), tebal, miring, warna, dan jarak antar huruf (tracking, satuan 1/1000 em seperti di InDesign: positif = renggang, negatif = rapat; sekarang ${t.tr || 0}). Editor tidak punya kerning per pasangan huruf.`,
     '',
     'Mohon beri SOLUSI KONKRET langkah demi langkah agar hasilnya menjadi 100% sama:',
     '1. Identifikasi font asli yang paling mungkin (nama persis + varian/weight), dan jelaskan perbedaan yang terlihat di gambar (keluarga font, ukuran, ketebalan, miring, jarak huruf).',
