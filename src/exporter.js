@@ -149,7 +149,7 @@ export async function exportPdf(bytes, pages, assets) {
     const drawLines = async (t) => {
       const fonts = await getFonts(t);
       const lines = t.str.replace(/\u00a0/g, ' ').split('\n');
-      const lh = t.fs * 1.2;
+      const lh = t.lh || ((t.orig?.ascent ?? 0.92) - (t.orig?.descent ?? -0.25)) * t.fs;
       const ca = Math.cos(t.angle || 0), sa = Math.sin(t.angle || 0);
       const rot = degrees(((t.angle || 0) * 180) / Math.PI);
       lines.forEach((line, i) => {
