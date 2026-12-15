@@ -1,7 +1,7 @@
 // Menulis hasil edit ke PDF asli memakai pdf-lib.
 import { PDFDocument, StandardFonts, rgb, degrees } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
-import { standardName, customFonts } from './fonts.js';
+import { standardName, customFonts, origFonts, GENERIC, getLibBytes, resolveLib } from './fonts.js';
 
 const STD = {
   'Helvetica': StandardFonts.Helvetica,
@@ -33,16 +33,34 @@ export async function exportPdf(bytes, pages, assets) {
   const imgCache = new Map();
   const warnings = new Set();
 
-  async function getFont(sel) {
-    const key = customFonts.has(sel.family) ? sel.family : standardName(sel.family, sel.bold, sel.italic);
-    if (!fontCache.has(key)) {
-      if (customFonts.has(sel.family)) {
-        fontCache.set(key, await doc.embedFont(customFonts.get(sel.family).bytes, { subset: true }));
-      } else {
-        fontCache.set(key, await doc.embedFont(STD[key]));
-      }
+  // Font tunggal (bukan 'orig'): standar PDF, library bawaan, atau unggahan
+  async function getPlain(sel) {
+    const generic = GENERIC[sel.family];
+    if (generic) {
+      const key = standardName(sel.family, sel.bold, sel.italic);
+      if (!fontCache.has(key)) fontCache.set(key, await doc.embedFont(STD[key]));
+      return fontCache.get(key);
     }
-    return fontCache.get(key);
+    if (customFonts.has(sel.family)) {
+      const k = 'c:' + sel.family;
+      if (!fontCache.has(k)) fontCache.set(k, await doc.embedFont(customFonts.get(sel.family).bytes, { subset: true }));
+      return fontCache.get(k);
+    }
+    const { lib, key } = resolveLib(sel);
+    const k = 'l:' + lib.id + key;
+    if (!fontCache.has(k)) fontCache.set(k, await doc.embedFont(await getLibBytes(sel), { subset: true }));
+    return fontCache.get(k);
+  }
+  /** Daftar font untuk sebuah teks: [utama, cadangan]. Utama 'orig' = font asli PDF yang ter-embed. */
+  async function getFonts(t) {
+    const fb = t.orig ? { family: t.orig.font.family, bold: t.orig.font.bold, italic: t.orig.font.italic } : { family: 'sans', bold: false, italic: false };
+    if (t.font.family === 'orig' && t.orig && origFonts.get(t.orig.fontId)?.usable) {
+      const rec = origFonts.get(t.orig.fontId);
+      const k = 'o:' + rec.id;
+      if (!fontCache.has(k)) fontCache.set(k, await doc.embedFont(rec.bytes, { subset: false }));
+      return [fontCache.get(k), await getPlain(fb)];
+    }
+    return [await getPlain(t.font.family === 'orig' ? fb : t.font)];
   }
   async function getImage(key) {
     if (!imgCache.has(key)) {
@@ -51,14 +69,17 @@ export async function exportPdf(bytes, pages, assets) {
     }
     return imgCache.get(key);
   }
-  function safeText(font, str) {
-    let set;
-    try { set = new Set(font.getCharacterSet()); } catch { return str; }
-    let out = '';
+  const hasGlyph = (font, ch) => {
+    try { return font.getCharacterSet().includes(ch.codePointAt(0)); } catch { return true; }
+  };
+  /** Pecah teks menjadi potongan (font, teks); huruf yang tak ada di font utama jatuh ke cadangan. */
+  function runs(fonts, str) {
+    const out = [];
     for (const ch of str) {
-      if (ch === '\n' || set.has(ch.codePointAt(0))) out += ch;
-      else if (ch === ' ') out += ' ';
-      else { out += '?'; warnings.add(ch); }
+      let f = fonts.find((x) => hasGlyph(x, ch));
+      if (!f) { f = fonts[fonts.length - 1]; if (ch.trim()) warnings.add(ch); if (!hasGlyph(f, ch)) { out.push([f, '?']); continue; } }
+      const last = out[out.length - 1];
+      if (last && last[0] === f) last[1] += ch; else out.push([f, ch]);
     }
     return out;
   }
@@ -104,17 +125,20 @@ export async function exportPdf(bytes, pages, assets) {
 
     // 3) teks (diedit + baru)
     const drawLines = async (t) => {
-      const font = await getFont(t.font);
-      const lines = safeText(font, t.str).split('\n');
+      const fonts = await getFonts(t);
+      const lines = t.str.replace(/\u00a0/g, ' ').split('\n');
       const lh = t.fs * 1.2;
       const ca = Math.cos(t.angle || 0), sa = Math.sin(t.angle || 0);
+      const rot = degrees(((t.angle || 0) * 180) / Math.PI);
       lines.forEach((line, i) => {
         if (!line) return;
         const off = -i * lh;
-        page.drawText(line, {
-          x: t.x - sa * off, y: t.y + ca * off, size: t.fs, font,
-          color: c01(t.color), rotate: degrees(((t.angle || 0) * 180) / Math.PI),
-        });
+        let x = t.x - sa * off, y = t.y + ca * off;
+        for (const [font, text] of runs(fonts, line)) {
+          page.drawText(text, { x, y, size: t.fs, font, color: c01(t.color), rotate: rot });
+          const w = font.widthOfTextAtSize(text, t.fs);
+          x += ca * w; y += sa * w;
+        }
       });
     };
     for (const t of P.texts) if (t.changed && !t.deleted && t.str.length) await drawLines(t);

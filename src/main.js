@@ -2,7 +2,7 @@ import './style.css';
 import * as pdfjs from 'pdfjs-dist';
 import { loadPdf, extractText, extractImages } from './extract.js';
 import { exportPdf } from './exporter.js';
-import { FAMILIES, customFonts, registerCustomFont, cssFor, standardName } from './fonts.js';
+import { GENERIC, LIB, customFonts, registerCustomFont, cssFor, registerOrigFont, origFonts, origCoverage, preloadGeneric, libLabel } from './fonts.js';
 import { sampleBox } from './sample.js';
 
 const { Util } = pdfjs;
@@ -75,14 +75,14 @@ function syncButtons() {
 const blCache = new Map();
 function baselineRatio(css, A, D) {
   const key = `${css.family}|${css.weight}|${css.style}|${A}|${D}`;
-  if (blCache.has(key)) return blCache.get(key);
+  if (css.ready && blCache.has(key)) return blCache.get(key);
   const p = el('div');
   p.style.cssText = `position:absolute;visibility:hidden;white-space:pre;font-size:100px;line-height:${(A - D) * 100}px;font-family:${css.family};font-weight:${css.weight};font-style:${css.style}`;
   p.innerHTML = 'Hxg<span style="display:inline-block;width:0;height:0"></span>';
   document.body.appendChild(p);
   const r = (p.lastChild.getBoundingClientRect().bottom - p.getBoundingClientRect().top) / 100;
   p.remove();
-  blCache.set(key, r);
+  if (css.ready) blCache.set(key, r);
   return r;
 }
 
@@ -166,12 +166,19 @@ async function ensurePage(pi) {
     const ext = P.extracted ? null : Promise.all([extractText(P.pdfPage), extractImages(P.pdfPage)]);
     await task.promise;
     if (ext) {
-      const [texts, images] = await ext;
-      P.texts = texts.map((o) => ({
-        id: o.id, orig: o, str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle,
-        font: { family: o.font.family, bold: o.font.bold, italic: o.font.italic },
-        color: [0, 0, 0], bg: [255, 255, 255], sampled: false, changed: false, deleted: false,
-      }));
+      const [{ items: texts, embedded }, images] = await ext;
+      await Promise.all(embedded.map((f) => registerOrigFont(f.id, f.bytes, f.name)));
+      await preloadGeneric();
+      P.texts = texts.map((o) => {
+        // pakai font asli PDF bila hampir semua hurufnya tersedia; jika tidak, font pengganti terbaik
+        const useOrig = origCoverage(o.fontId, o.str) >= 0.9;
+        const def = useOrig ? { family: 'orig', bold: false, italic: false } : { family: o.font.family, bold: o.font.bold, italic: o.font.italic };
+        return {
+          id: o.id, orig: o, str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle,
+          font: { ...def }, defFont: def,
+          color: [0, 0, 0], bg: [255, 255, 255], sampled: false, changed: false, deleted: false,
+        };
+      });
       P.images = images.map((o) => ({
         id: o.id, orig: o, objId: o.objId, x: o.x, y: o.y, w: o.w, h: o.h,
         asset: null, fill: [255, 255, 255], sampled: false, changed: false, deleted: false,
@@ -265,6 +272,9 @@ function setNodeText(node, str) {
   node.insertBefore(document.createTextNode(str), node.firstChild);
 }
 
+const fbOf = (t) => t.orig && { family: t.orig.font.family, bold: t.orig.font.bold, italic: t.orig.font.italic };
+const fontCss = (t) => cssFor(t.font, { origId: t.orig?.fontId, fb: fbOf(t) });
+
 function applyText(pi, t, kind, typing = false) {
   const P = S.pages[pi];
   const rec = P.nodes.get(`${kind}:${t.id}`);
@@ -276,7 +286,8 @@ function applyText(pi, t, kind, typing = false) {
   const ang = Math.atan2(m[1], m[0]);
   const A = t.orig ? t.orig.ascent : 0.92, D = t.orig ? t.orig.descent : -0.25;
   const H = (A - D) * px;
-  const css = cssFor(t.font);
+  const css = fontCss(t);
+  if (!css.ready && !t._loading) { t._loading = true; css.load().then(() => { t._loading = false; applyText(pi, t, kind); }); }
   const bo = baselineRatio(css, A, D) * px;
   const editing = document.activeElement === node;
   const visible = t.changed || editing || kind === 'added';
@@ -610,51 +621,58 @@ function renderPanel(soft) {
   renderImagePanel(panel, it);
 }
 
-function fontOptions(cur) {
+const variantLabel = (f) => (f.bold ? ' Bold' : '') + (f.italic ? ' Italic' : '');
+const famLabel = (id) => GENERIC[id]?.label || libLabel(id);
+
+function fontOptions(cur, t) {
+  const opt = (v, label) => `<option value="${v}" ${cur === v ? 'selected' : ''}>${esc(label)}</option>`;
   let h = '';
-  for (const [k, f] of Object.entries(FAMILIES)) h += `<option value="${k}" ${cur === k ? 'selected' : ''}>${f.label}</option>`;
-  for (const f of customFonts.values()) h += `<option value="${f.id}" ${cur === f.id ? 'selected' : ''}>★ ${esc(f.name)} (unggahan)</option>`;
+  if (t.orig && origFonts.get(t.orig.fontId)?.usable) h += `<optgroup label="Dari PDF">${opt('orig', 'Font asli PDF — ' + t.orig.font.realName)}</optgroup>`;
+  h += '<optgroup label="Standar PDF">' + Object.keys(GENERIC).map((k) => opt(k, GENERIC[k].label)).join('') + '</optgroup>';
+  h += '<optgroup label="Library bawaan">' + LIB.filter((f) => !['arimo', 'tinos', 'cousine'].includes(f.id)).map((f) => opt(f.id, f.label)).join('') + '</optgroup>';
+  if (customFonts.size) h += '<optgroup label="Unggahan">' + [...customFonts.values()].map((f) => opt(f.id, '★ ' + f.name)).join('') + '</optgroup>';
   return h;
 }
 
 function renderDocPanel(panel) {
   const fonts = new Map();
   S.pages.forEach((P) => P?.texts.forEach((t) => {
-    const k = t.orig.font.realName;
-    const f = fonts.get(k) || { n: 0, f: t.orig.font };
+    const k = t.orig.fontId;
+    const f = fonts.get(k) || { n: 0, o: t.orig };
     f.n++; fonts.set(k, f);
   }));
   let rows = '';
-  [...fonts.entries()].sort((a, b) => b[1].n - a[1].n).forEach(([name, v]) => {
-    rows += `<tr><td title="${esc(name)}">${esc(name)}</td><td>${v.n}</td><td>${esc(familyName(v.f))}</td></tr>`;
+  [...fonts.entries()].sort((a, b) => b[1].n - a[1].n).forEach(([id, v]) => {
+    const f = v.o.font, usable = origFonts.get(id)?.usable;
+    const sub = usable ? '✓ font asli PDF' : (f.exact ? '' : '≈ ') + famLabel(f.family) + variantLabel(f);
+    rows += `<tr><td title="${esc(f.realName)}">${esc(f.realName)}</td><td>${v.n}</td><td title="${esc(sub)}">${esc(sub)}</td></tr>`;
   });
   panel.innerHTML = `
     <h3>Dokumen</h3>
     <div class="hint">${esc(S.name)} · ${S.pdf.numPages} halaman<br>Klik teks atau gambar untuk mengedit.</div>
     <h3>Font terdeteksi</h3>
-    ${rows ? `<table class="fonts"><tr><th>Font asli</th><th>Teks</th><th>Pengganti</th></tr>${rows}</table>` : '<div class="hint">Menunggu halaman dimuat…</div>'}
-    <div class="hint small">Font asli di PDF biasanya hanya berisi huruf yang terpakai (subset), sehingga saat teks diubah dipakai font pengganti yang paling mirip. Untuk hasil identik, unggah file font aslinya (.ttf/.otf) lalu pilih di panel teks.</div>
+    ${rows ? `<table class="fonts"><tr><th>Font asli</th><th>Teks</th><th>Dipakai</th></tr>${rows}</table>` : '<div class="hint">Menunggu halaman dimuat…</div>'}
+    <div class="hint small"><b>✓ font asli PDF</b>: huruf yang sudah ada dipakai langsung dari font di PDF; huruf baru diambil dari font pengganti dengan nama yang sama (bila ada di library). <b>≈</b> = font tidak dikenali, ditebak dari bentuknya — unggah file font aslinya (.ttf/.otf) untuk hasil identik.</div>
     <h3>Pintasan</h3>
     <div class="hint small">Ctrl+Z / Ctrl+Shift+Z: undo/redo · Esc: selesai edit · Delete: hapus gambar</div>`;
 }
-const familyName = (f) => {
-  const fam = f.family === 'serif' ? 'Times' : f.family === 'mono' ? 'Courier' : 'Helvetica';
-  return fam + (f.bold ? ' Bold' : '') + (f.italic ? ' Italic' : '');
-};
 
 function renderTextPanel(panel, t) {
   const o = t.orig;
   const isCustom = customFonts.has(t.font.family);
-  const sameFontCount = o ? S.pages.reduce((n, P) => n + (P ? P.texts.filter((x) => x.orig.font.realName === o.font.realName).length : 0), 0) : 0;
+  const sameFontCount = o ? S.pages.reduce((n, P) => n + (P ? P.texts.filter((x) => x.orig.fontId === o.fontId).length : 0), 0) : 0;
+  const usable = o && origFonts.get(o.fontId)?.usable;
+  const fb = o && fbOf(t);
   panel.innerHTML = `
     <h3>${o ? 'Teks' : 'Teks baru'}</h3>
     ${o ? `<div class="fontcard">
       <div class="lbl">Font asli terdeteksi</div>
       <div class="big">${esc(o.font.realName)}</div>
-      <div class="meta">${esc(o.font.type || '—')} · ${r1(o.fs)} pt · ${esc(familyName(o.font))}</div>
+      <div class="meta">${esc(o.font.type || '—')} · ${r1(o.fs)} pt · ${o.font.embedded ? 'ter-embed di PDF' : 'tidak ter-embed'}</div>
+      <div class="meta">${usable ? '✓ Huruf yang ada dipakai dari font asli. ' : ''}${usable ? 'Huruf baru' : 'Pengganti'}: <b>${esc(famLabel(fb.family) + variantLabel(fb))}</b> (${esc(o.font.why)})</div>
     </div>` : ''}
     <label>Font untuk edit
-      <select id="p-family">${fontOptions(t.font.family)}</select>
+      <select id="p-family">${fontOptions(t.font.family, t)}</select>
     </label>
     <div class="row">
       <button id="p-bold" class="tgl ${t.font.bold ? 'on' : ''}" ${isCustom ? 'disabled' : ''}><b>B</b></button>
@@ -667,7 +685,7 @@ function renderTextPanel(panel, t) {
     </div>
     <button id="p-upload" class="btn wide">Unggah font (.ttf / .otf)…</button>
     <input id="p-fontfile" type="file" accept=".ttf,.otf,.woff" hidden>
-    ${o && sameFontCount > 1 ? `<button id="p-applyall" class="btn wide">Terapkan font ini ke ${sameFontCount} teks ber‑font “${esc(o.font.realName)}”</button>` : ''}
+    ${o && sameFontCount > 1 ? `<button id="p-applyall" class="btn wide">Terapkan font ini ke ${sameFontCount} teks yang berfont asli sama</button>` : ''}
     <div class="row">
       ${o ? '<button id="p-reset" class="btn">Reset ke asli</button>' : ''}
       <button id="p-del" class="btn danger">Hapus teks</button>
@@ -676,8 +694,12 @@ function renderTextPanel(panel, t) {
 
   const mut = (fn) => () => { const s = snapshot(); fn(); if (o) { t.changed = true; ensureSampled(S.sel.pi, t); } pushHistory(s); refreshSel(); };
   $('#p-family').onchange = (e) => mut(() => { t.font.family = e.target.value; })();
-  $('#p-bold').onclick = mut(() => { t.font.bold = !t.font.bold; });
-  $('#p-italic').onclick = mut(() => { t.font.italic = !t.font.italic; });
+  const flip = (k) => mut(() => {
+    if (t.font.family === 'orig') t.font = { ...fb };
+    t.font[k] = !t.font[k];
+  });
+  $('#p-bold').onclick = flip('bold');
+  $('#p-italic').onclick = flip('italic');
   $('#p-size').onchange = (e) => mut(() => { t.fs = Math.max(1, +e.target.value || t.fs); })();
   $('#p-color').oninput = (e) => { t.color = fromHex(e.target.value); t.changed = true; refreshSel(true); };
   $('#p-color').onchange = () => pushHistory(S._cs);
@@ -699,7 +721,7 @@ function renderTextPanel(panel, t) {
   if ($('#p-applyall')) $('#p-applyall').onclick = () => {
     const s = snapshot();
     S.pages.forEach((P, pi) => P?.texts.forEach((x) => {
-      if (x.orig.font.realName === o.font.realName) { x.font = { ...t.font }; x.changed = true; ensureSampled(pi, x); }
+      if (x.orig.fontId === o.fontId) { x.font = { ...t.font }; x.changed = true; ensureSampled(pi, x); }
     }));
     pushHistory(s);
     S.pages.forEach((P, i) => P?.ready && buildOverlay(i));
@@ -707,7 +729,7 @@ function renderTextPanel(panel, t) {
   };
   if ($('#p-reset')) $('#p-reset').onclick = () => {
     const s = snapshot();
-    Object.assign(t, { str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle, font: { family: o.font.family, bold: o.font.bold, italic: o.font.italic }, changed: false, deleted: false });
+    Object.assign(t, { str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle, font: { ...t.defFont }, changed: false, deleted: false });
     pushHistory(s); refreshSel(); renderPanel();
   };
   $('#p-del').onclick = () => {
@@ -833,6 +855,6 @@ viewer.addEventListener('drop', (e) => {
   if (f) openPdf(f);
 });
 // preload font bawaan agar pengukuran baseline akurat
-for (const fam of ['Arimo', 'Tinos', 'Cousine']) for (const w of [400, 700]) for (const st of ['normal', 'italic']) document.fonts.load(`${st} ${w} 16px ${fam}`);
+preloadGeneric();
 syncButtons();
 renderPanel();

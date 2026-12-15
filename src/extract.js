@@ -1,7 +1,7 @@
 // Ekstraksi teks (dengan info font) dan gambar dari halaman PDF memakai pdf.js
 import * as pdfjs from 'pdfjs-dist';
 import workerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
-import { classifyFont } from './fonts.js';
+import { matchFont } from './fonts.js';
 
 pdfjs.GlobalWorkerOptions.workerSrc = workerUrl;
 const { OPS, Util } = pdfjs;
@@ -66,29 +66,34 @@ export async function extractText(page) {
   }
 
   const fontCache = new Map();
-  return merged
+  const embedded = new Map();
+  const items = merged
     .filter((m) => m.str.trim().length > 0)
     .map((m, i) => {
       if (!fontCache.has(m.fontId)) {
         const fo = getFontObj(page, m.fontId);
         fontCache.set(m.fontId, {
           obj: fo,
-          cls: classifyFont(fo?.name || fo?.loadedName, fo, m.styleFamily),
+          cls: matchFont(fo?.name || fo?.loadedName, fo, m.styleFamily),
           type: fo?.type || fo?.subtype || '',
+          bytes: fo?.data instanceof Uint8Array && fo.data.length ? fo.data : null,
         });
       }
       const fc = fontCache.get(m.fontId);
+      if (fc.bytes) embedded.set(m.fontId, { id: m.fontId, bytes: fc.bytes, name: fc.cls.realName });
       const trimmedRight = m.str.replace(/\s+$/, '');
       return {
         id: `t${i}`,
+        fontId: m.fontId,
         str: trimmedRight,
         x: m.x, y: m.y, w: m.w * (trimmedRight.length / m.str.length), h: m.h,
         fs: m.fs, angle: m.angle,
         ascent: clamp(m.ascent ?? 0.9, 0.8, 1.0) + 0.1,
         descent: clamp(m.descent ?? -0.2, -0.4, -0.15) - 0.08,
-        font: { realName: fc.cls.realName, type: fc.type, family: fc.cls.family, bold: fc.cls.bold, italic: fc.cls.italic },
+        font: { realName: fc.cls.realName, type: fc.type, embedded: !!fc.bytes, family: fc.cls.family, bold: fc.cls.bold, italic: fc.cls.italic, exact: fc.cls.exact, why: fc.cls.why },
       };
     });
+  return { items, embedded: [...embedded.values()] };
 }
 
 function perp(a, b) {
