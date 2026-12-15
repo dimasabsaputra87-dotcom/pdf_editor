@@ -1,0 +1,27 @@
+import { createRequire } from 'node:module';
+const { chromium } = createRequire(process.env.PW_ROOT + '/')('playwright');
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+const [sample, out] = process.argv.slice(2);
+const srv = spawn('npx', ['vite', 'preview', '--bypass-lock', '--port', '4176', '--strictPort'], { stdio: 'ignore' });
+await new Promise((r) => setTimeout(r, 5000));
+const b = await chromium.launch({ executablePath: process.env.PW_BIN || undefined });
+const p = await b.newPage({ viewport: { width: 1300, height: 900 } });
+p.on('pageerror', (e) => console.log('[pageerror]', e.message));
+p.on('console', (m) => { if (m.type() === 'error') console.log('[console]', m.text()); });
+await p.goto('http://localhost:4176/');
+await p.setInputFiles('#file-pdf', sample);
+await p.waitForSelector('.txt'); await p.waitForTimeout(1000);
+console.log(JSON.stringify(await p.evaluate(() => window.__S.pages[0].texts.map((t) => ({ s: t.str, font: t.font.family, name: t.orig.font.realName, why: t.orig.font.why })))));
+// edit: judul (Roboto Bold) -> tambah huruf baru
+await p.locator('.txt', { hasText: 'Laporan' }).click();
+await p.keyboard.press('End'); await p.keyboard.type(' Zebra QJX');
+await p.locator('.txt', { hasText: 'Total' }).click();
+await p.keyboard.press('End'); await p.keyboard.type(' Quartz');
+await p.keyboard.press('Escape');
+await p.locator('.txt', { hasText: 'Total' }).click();
+await p.screenshot({ path: out + '-ui.png' });
+const buf = await p.evaluate(async () => Array.from((await window.__save()).bytes));
+fs.writeFileSync(out + '-edited.pdf', Buffer.from(buf));
+console.log('saved', buf.length, JSON.stringify(await p.evaluate(async () => (await window.__save()).warnings)));
+await b.close(); srv.kill();

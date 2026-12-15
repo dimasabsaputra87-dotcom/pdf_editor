@@ -4,7 +4,7 @@ Editor PDF berbasis browser (semua diproses lokal, file tidak diunggah).
 
 ## Fitur
 - **Edit teks langsung di halaman**: klik teks lalu ketik. Potongan teks sebaris digabung jadi satu kotak edit.
-- **Deteksi font**: nama font asli (mis. `Calibri-Bold`), tipe, ukuran pt, serta klasifikasi sans/serif/mono + bold/italic. Panel kanan juga merangkum semua font di dokumen.
+- **Deteksi & pemakaian font asli**: font yang ter-embed di PDF dibaca ulang dan dipakai langsung untuk huruf yang sudah ada di dalamnya, sehingga hasil edit tidak terlihat berganti font. Huruf yang belum ada di subset diambil dari font pengganti yang dicocokkan lewat nama (Calibri→Carlito, Cambria→Caladea, Georgia→Gelasio, Arial/Helvetica, Times, Courier, Roboto, Open Sans, Lato, Montserrat, Poppins, Inter, dll.). Panel kanan menampilkan font asli, tipe, status ter-embed, dan font yang dipakai.
 - **Ganti font / ukuran / warna / latar**, atau unggah font `.ttf/.otf` sendiri; satu klik untuk menerapkan font ke semua teks yang berfont sama.
 - Warna teks & warna latar diambil otomatis dari hasil render halaman.
 - **Gambar**: klik gambar asli untuk pindah, ubah ukuran, ganti, atau hapus; tambah gambar PNG/JPG baru.
@@ -28,7 +28,9 @@ Catatan: repo private butuh paket GitHub berbayar untuk Pages.
 ## Cara kerja & batasan
 Teks/gambar asli yang diubah **ditutup** dengan kotak berwarna latar, lalu teks/gambar baru digambar di atasnya (pdf-lib).
 - Konten lama tetap ada di balik penutup (bisa terbaca lewat copy/search); jangan dipakai sebagai redaksi data sensitif.
-- Font asli di PDF biasanya subset, jadi edit memakai font pengganti (Helvetica/Times/Courier) atau font unggahan. Untuk hasil identik, unggah font aslinya.
+- Font asli hanya bisa dipakai ulang bila berformat TrueType (glyf) dan punya pemetaan Unicode. Font CFF/Type1 atau font tanpa pemetaan dianggap tidak bisa dipakai ulang; editor memakai font pengganti (tanda ≈ bila hanya ditebak dari bentuknya). Untuk hasil identik, unggah file font aslinya.
+- Kerning/jarak huruf khusus dari PDF asli tidak ikut terbawa, sehingga lebar teks bisa sedikit berbeda.
+- Daftar font library dibuat oleh `node scripts/gen-fontlib.mjs` (sumber: paket @fontsource).
 - Font bawaan hanya mendukung karakter Latin (WinAnsi); karakter lain diganti `?` dan ada peringatan — unggah font kustom.
 - Latar bergradien/foto akan terlihat kotak penutupnya; atur warna "Latar" di panel.
 
