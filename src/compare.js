@@ -61,7 +61,8 @@ export function measureFont({ canvas, vp, dpr, t, family }) {
   // kemiripan bentuk (IoU tinta), cari geser terbaik +-2 px
   const rb = boxBlur(ref, w, h), cb = boxBlur(cand, w, h);
   let best = 0;
-  for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+  const R = Math.max(2, Math.min(8, Math.round(px / 12))); // huruf besar -> toleransi geser lebih lebar
+  for (let dy = -R; dy <= R; dy++) for (let dx = -R; dx <= R; dx++) {
     let inter = 0, uni = 0;
     for (let y = Math.max(0, dy); y < Math.min(h, h + dy); y++) {
       for (let x = Math.max(0, dx); x < Math.min(w, w + dx); x++) {
