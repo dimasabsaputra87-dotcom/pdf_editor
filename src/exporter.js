@@ -1,5 +1,5 @@
 // Menulis hasil edit ke PDF asli memakai pdf-lib.
-import { PDFDocument, StandardFonts, rgb, degrees, CustomFontEmbedder } from 'pdf-lib';
+import { PDFDocument, StandardFonts, rgb, degrees, CustomFontEmbedder, setCharacterSpacing } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import { standardName, customFonts, origFonts, GENERIC, getLibBytes, resolveLib } from './fonts.js';
 
@@ -156,9 +156,13 @@ export async function exportPdf(bytes, pages, assets) {
         if (!line) return;
         const off = -i * lh;
         let x = t.x - sa * off, y = t.y + ca * off;
+        // jarak huruf (tracking, 1/1000 em) -> operator Tc (dalam pt); berlaku per huruf, seperti letter-spacing CSS
+        const tc = ((t.tr || 0) / 1000) * t.fs;
         for (const [font, text] of runs(fonts, line)) {
+          if (tc) page.pushOperators(setCharacterSpacing(tc));
           page.drawText(text, { x, y, size: t.fs, font, color: c01(t.color), rotate: rot });
-          const w = font.widthOfTextAtSize(text, t.fs);
+          if (tc) page.pushOperators(setCharacterSpacing(0));
+          const w = font.widthOfTextAtSize(text, t.fs) + tc * [...text].length;
           x += ca * w; y += sa * w;
         }
       });
