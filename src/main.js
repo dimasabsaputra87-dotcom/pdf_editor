@@ -17,7 +17,7 @@ const r1 = (v) => Math.round(v * 10) / 10;
 // ---------------------------------------------------------------- state
 const S = {
   name: 'dokumen.pdf', bytes: null, pdf: null,
-  pages: [], scale: 1, sel: null, mode: null,
+  pages: [], scale: 1, sel: null, multi: [], mode: null,
   assets: new Map(), history: [], future: [], visible: new Map(), curPage: 0, seq: 0,
 };
 window.__S = S; // untuk debugging / test
@@ -42,7 +42,7 @@ function restore(str) {
     d.images.forEach((r) => { const m = P.images.find((x) => x.id === r.id); if (m) Object.assign(m, r); });
     P.added = d.added;
   });
-  S.sel = null;
+  S.sel = null; S.multi = [];
   S.pages.forEach((P, i) => P.ready && buildOverlay(i));
   renderPanel();
 }
@@ -74,11 +74,11 @@ function syncButtons() {
 
 // ---------------------------------------------------------------- baseline metrik
 const blCache = new Map();
-function baselineRatio(css, A, D) {
-  const key = `${css.family}|${css.weight}|${css.style}|${A}|${D}`;
+function baselineRatio(css, lhR) {
+  const key = `${css.family}|${css.weight}|${css.style}|${lhR}`;
   if (css.ready && blCache.has(key)) return blCache.get(key);
   const p = el('div');
-  p.style.cssText = `position:absolute;visibility:hidden;white-space:pre;font-size:100px;line-height:${(A - D) * 100}px;font-family:${css.family};font-weight:${css.weight};font-style:${css.style}`;
+  p.style.cssText = `position:absolute;visibility:hidden;white-space:pre;font-size:100px;line-height:${lhR * 100}px;font-family:${css.family};font-weight:${css.weight};font-style:${css.style}`;
   p.innerHTML = 'Hxg<span style="display:inline-block;width:0;height:0"></span>';
   document.body.appendChild(p);
   const r = (p.lastChild.getBoundingClientRect().bottom - p.getBoundingClientRect().top) / 100;
@@ -144,10 +144,9 @@ async function buildPages() {
     host.appendChild(pageEl);
     P.dom = { page: pageEl, canvas, overlay };
     overlay.addEventListener('pointerdown', (e) => {
-      if (e.target === overlay) {
-        if (S.mode === 'text') { e.preventDefault(); placeText(i, e); return; }
-        select(null);
-      }
+      if (e.target !== overlay) return;
+      if (S.mode === 'text') { e.preventDefault(); placeText(i, e); return; }
+      startMarquee(e, i);
     });
     observer.observe(pageEl);
   }
@@ -177,7 +176,7 @@ async function ensurePage(pi) {
         const def = useOrig ? { family: 'orig', bold: false, italic: false } : { family: o.font.family, bold: o.font.bold, italic: o.font.italic };
         return {
           id: o.id, orig: o, str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle,
-          font: { ...def }, defFont: def,
+          font: { ...def }, defFont: def, lh: null,
           color: [0, 0, 0], bg: [255, 255, 255], sampled: false, changed: false, deleted: false,
         };
       });
@@ -250,6 +249,8 @@ function mountText(pi, t, kind) {
     if (S.mode === 'text') return;
     if (e.target === mv) return;
     e.stopPropagation();
+    if (e.shiftKey || e.ctrlKey || e.metaKey) { e.preventDefault(); toggleSelect({ pi, kind, id: t.id }); return; }
+    if (S.multi.some((m) => m.id === t.id && m.kind === kind)) return; // tetap dalam seleksi jamak
     select({ pi, kind, id: t.id });
   });
   node.addEventListener('dblclick', (e) => {
@@ -310,10 +311,11 @@ function applyText(pi, t, kind, typing = false) {
   const px = Math.hypot(m[0], m[1]);
   const ang = Math.atan2(m[1], m[0]);
   const A = t.orig ? t.orig.ascent : 0.92, D = t.orig ? t.orig.descent : -0.25;
-  const H = (A - D) * px;
+  const lhR = t.lh ? t.lh / t.fs : A - D;
+  const H = lhR * px;
   const css = fontCss(t);
   if (!css.ready && !t._loading) { t._loading = true; css.load().then(() => { t._loading = false; applyText(pi, t, kind); }); }
-  const bo = baselineRatio(css, A, D) * px;
+  const bo = baselineRatio(css, lhR) * px;
   const editing = document.activeElement === node;
   const visible = t.changed || editing || kind === 'added';
 
@@ -576,10 +578,135 @@ function startImageDrag(e, pi, im, kind, mode) {
 
 // ---------------------------------------------------------------- seleksi
 function select(sel) {
+  S.multi = [];
   if (!sel || !S.sel || sel.id !== S.sel.id || sel.kind !== S.sel.kind || sel.pi !== S.sel.pi) S.textSel = null;
   S.sel = sel;
   markSelected();
   renderPanel();
+}
+
+
+// ---------------------------------------------------------------- seleksi jamak & gabung
+const findItem = (m) => {
+  const P = S.pages[m.pi];
+  return m.kind === 'text' ? P.texts.find((t) => t.id === m.id) : P.added.find((t) => t.id === m.id);
+};
+function applySelection(list) {
+  document.activeElement?.blur?.();
+  if (list.length >= 2) { S.multi = list; S.sel = null; }
+  else { S.multi = []; S.sel = list[0] || null; }
+  S.textSel = null;
+  markSelected();
+  renderPanel();
+}
+function toggleSelect(sel) {
+  let cur = S.multi.length ? S.multi.slice() : S.sel && S.sel.kind !== 'image' ? [S.sel] : [];
+  if (cur.length && cur[0].pi !== sel.pi) cur = [];
+  const i = cur.findIndex((m) => m.id === sel.id && m.kind === sel.kind);
+  if (i >= 0) cur.splice(i, 1); else cur.push(sel);
+  applySelection(cur);
+}
+function startMarquee(e, pi) {
+  e.preventDefault();
+  document.activeElement?.blur?.();
+  const P = S.pages[pi];
+  const ov = P.dom.overlay, or = ov.getBoundingClientRect();
+  const x0 = e.clientX, y0 = e.clientY;
+  const add = e.shiftKey || e.ctrlKey || e.metaKey;
+  let box = null, moved = false, rect = null;
+  const mm = (ev) => {
+    if (!moved && Math.hypot(ev.clientX - x0, ev.clientY - y0) < 5) return;
+    moved = true;
+    if (!box) { box = el('div', 'marquee'); ov.appendChild(box); }
+    rect = { l: Math.min(x0, ev.clientX), t: Math.min(y0, ev.clientY), r: Math.max(x0, ev.clientX), b: Math.max(y0, ev.clientY) };
+    Object.assign(box.style, { left: rect.l - or.left + 'px', top: rect.t - or.top + 'px', width: rect.r - rect.l + 'px', height: rect.b - rect.t + 'px' });
+  };
+  const up = () => {
+    removeEventListener('pointermove', mm); removeEventListener('pointerup', up);
+    box?.remove();
+    if (!moved) { if (!add) select(null); return; }
+    const hits = [];
+    for (const [key, rec] of P.nodes) {
+      if (!rec.node.classList.contains('txt') || rec.node.style.display === 'none') continue;
+      const n = rec.node.getBoundingClientRect();
+      if (n.right >= rect.l && n.left <= rect.r && n.bottom >= rect.t && n.top <= rect.b) hits.push({ pi, kind: rec.kind, id: key.slice(key.indexOf(':') + 1) });
+    }
+    let list = hits;
+    if (add) {
+      const cur = S.multi.length ? S.multi : S.sel && S.sel.kind !== 'image' && S.sel.pi === pi ? [S.sel] : [];
+      list = [...cur, ...hits.filter((h) => !cur.some((c) => c.id === h.id && c.kind === h.kind))];
+    }
+    applySelection(list);
+  };
+  addEventListener('pointermove', mm); addEventListener('pointerup', up);
+}
+
+/** Kelompokkan teks per baris (atas ke bawah) lalu kiri ke kanan. */
+function readingOrder(items) {
+  const arr = [...items].sort((a, b) => b.y - a.y);
+  const lines = [];
+  for (const t of arr) {
+    const ln = lines.find((l) => Math.abs(l.y - t.y) < Math.max(t.fs, l.fs) * 0.4);
+    if (ln) ln.items.push(t); else lines.push({ y: t.y, fs: t.fs, items: [t] });
+  }
+  lines.sort((a, b) => b.y - a.y);
+  lines.forEach((l) => l.items.sort((a, b) => a.x - b.x));
+  return lines;
+}
+const joinParts = (parts, sep) => parts.reduce((acc, p) => (acc === null ? p : acc + (/\s$/.test(acc) || /^\s/.test(p) ? '' : sep) + p), null) ?? '';
+
+function mergeSelected(oneLine) {
+  if (S.multi.length < 2) return;
+  const pi = S.multi[0].pi, P = S.pages[pi];
+  const items = S.multi.map(findItem).filter(Boolean);
+  if (items.length < 2) return;
+  const snap = snapshot();
+  const lines = readingOrder(items);
+  const flat = lines.flatMap((l) => l.items);
+  const first = flat[0];
+  flat.forEach((t) => t.orig && ensureSampled(pi, t));
+  const lineStrs = lines.map((l) => joinParts(l.items.map((t) => t.str.trim()), ' '));
+  first.str = oneLine ? joinParts(lineStrs, ' ') : lineStrs.join('\n');
+  first.lh = !oneLine && lines.length > 1 ? Math.abs(lines[0].y - lines[1].y) : null;
+  first.changed = true; first.deleted = false;
+  for (const t of flat.slice(1)) {
+    if (t.orig) { t.deleted = true; t.changed = true; }
+    else P.added = P.added.filter((a) => a.id !== t.id);
+  }
+  pushHistory(snap);
+  S.multi = [];
+  buildOverlay(pi);
+  select({ pi, kind: first.orig ? 'text' : 'added', id: first.id });
+  status(`${items.length} teks digabung menjadi satu${first.lh ? ' (multi‑baris)' : ''}`, 'ok');
+}
+function deleteMulti() {
+  if (!S.multi.length) return;
+  const pi = S.multi[0].pi, P = S.pages[pi];
+  const snap = snapshot();
+  for (const m of S.multi) {
+    const t = findItem(m);
+    if (!t) continue;
+    if (t.orig) { ensureSampled(pi, t); t.deleted = true; t.changed = true; }
+    else P.added = P.added.filter((a) => a.id !== t.id);
+  }
+  pushHistory(snap);
+  S.multi = []; S.sel = null;
+  buildOverlay(pi); markSelected(); renderPanel();
+}
+function renderMultiPanel(panel) {
+  const items = S.multi.map(findItem).filter(Boolean);
+  const lines = readingOrder(items);
+  const rows = lines.flatMap((l, li) => l.items.map((t) => `<li><span class="ln">${li + 1}</span>${esc(t.str.length > 46 ? t.str.slice(0, 46) + '…' : t.str)}</li>`)).join('');
+  panel.innerHTML = `
+    <h3>${items.length} teks dipilih</h3>
+    <ol class="mlist">${rows}</ol>
+    <button id="m-merge" class="btn primary wide">⛓ Gabung jadi 1 teks</button>
+    ${lines.length > 1 ? '<button id="m-merge1" class="btn wide">⛓ Gabung jadi 1 baris</button>' : ''}
+    <button id="m-del" class="btn wide danger">Hapus semua</button>
+    <div class="hint small">Urutan sesuai urutan baca (atas→bawah, kiri→kanan). Font, ukuran, dan warna mengikuti teks pertama. ${lines.length > 1 ? '“Gabung jadi 1 teks” mempertahankan jarak baris asli; “1 baris” menyambung dengan spasi.' : ''} Shift/Ctrl+klik menambah atau mengurangi pilihan; seret di area kosong untuk memilih dengan kotak.</div>`;
+  $('#m-merge').onclick = () => mergeSelected(false);
+  if ($('#m-merge1')) $('#m-merge1').onclick = () => mergeSelected(true);
+  $('#m-del').onclick = deleteMulti;
 }
 
 // ---------------------------------------------------------------- toolbar mengambang
@@ -589,6 +716,9 @@ document.body.appendChild(fbar);
 fbar.addEventListener('mousedown', (e) => e.preventDefault()); // jaga seleksi teks
 fbar.addEventListener('click', (e) => {
   const act = e.target.closest('[data-act]')?.dataset.act;
+  if (act === 'merge') return mergeSelected(false);
+  if (act === 'merge1') return mergeSelected(true);
+  if (act === 'mdel') return deleteMulti();
   const it = getSel();
   if (!act || !it) return;
   if (act === 'edit') beginEdit(S.sel.pi, it, S.sel.kind, null, S.textSel);
@@ -597,6 +727,23 @@ fbar.addEventListener('click', (e) => {
   else if (act === 'del') ($('#p-del') || $('#i-del'))?.click();
 });
 function updateToolbar() {
+  if (S.pdf && S.multi.length >= 2) {
+    const nodes = S.multi.map((m) => S.pages[m.pi]?.nodes.get(`${m.kind}:${m.id}`)?.node).filter(Boolean);
+    if (!nodes.length) { fbar.hidden = true; return; }
+    const rs = nodes.map((n) => n.getBoundingClientRect());
+    const r = { left: Math.min(...rs.map((x) => x.left)), top: Math.min(...rs.map((x) => x.top)), bottom: Math.max(...rs.map((x) => x.bottom)) };
+    const vr = $('#viewer').getBoundingClientRect();
+    if (r.bottom < vr.top + 4 || r.top > vr.bottom - 4) { fbar.hidden = true; return; }
+    const multiLine = readingOrder(S.multi.map(findItem).filter(Boolean)).length > 1;
+    fbar.innerHTML = `<span class="cnt">${S.multi.length} teks</span><button data-act="merge" class="ok">⛓ Gabung</button>${multiLine ? '<button data-act="merge1">1 baris</button>' : ''}<button data-act="mdel">🗑 Hapus</button>`;
+    fbar.hidden = false;
+    const w = fbar.offsetWidth;
+    let top = r.top - 42;
+    if (top < vr.top + 4) top = r.bottom + 8;
+    fbar.style.left = Math.max(8, Math.min(r.left, innerWidth - w - 8)) + 'px';
+    fbar.style.top = top + 'px';
+    return;
+  }
   const it = S.pdf && getSel();
   const rec = it && S.pages[S.sel.pi]?.nodes.get(`${S.sel.kind}:${S.sel.id}`);
   if (!rec || it.deleted) { fbar.hidden = true; return; }
@@ -637,6 +784,7 @@ addEventListener('resize', () => updateToolbar());
 function markSelected() {
   document.querySelectorAll('.sel').forEach((n) => n.classList.remove('sel'));
   document.querySelectorAll('.hnd').forEach((n) => n.remove());
+  for (const m of S.multi) S.pages[m.pi]?.nodes.get(`${m.kind}:${m.id}`)?.node.classList.add('sel');
   if (!S.sel) return;
   const P = S.pages[S.sel.pi];
   const rec = P?.nodes.get(`${S.sel.kind}:${S.sel.id}`);
@@ -668,7 +816,7 @@ function placeText(pi, e) {
   const [x, y] = pdfPoint(P, e);
   pushHistory();
   const a = {
-    id: 'n' + ++S.seq, type: 'text', str: 'Teks baru', x, y, fs: 14, angle: 0,
+    id: 'n' + ++S.seq, type: 'text', str: 'Teks baru', x, y, fs: 14, angle: 0, lh: null,
     color: [0, 0, 0], font: { family: 'sans', bold: false, italic: false },
   };
   P.added.push(a);
@@ -709,6 +857,7 @@ function renderPanel(soft) {
   const panel = $('#panel');
   if (soft && panel.contains(document.activeElement) && document.activeElement.tagName !== 'BUTTON') return;
   if (!S.pdf) { panel.innerHTML = '<div class="hint">Buka PDF untuk mulai.</div>'; return; }
+  if (S.multi.length >= 2) return renderMultiPanel(panel);
   const it = getSel();
   if (!it) return renderDocPanel(panel);
   if (!isImg(it)) return renderTextPanel(panel, it);
@@ -823,7 +972,7 @@ function renderTextPanel(panel, t) {
   };
   if ($('#p-reset')) $('#p-reset').onclick = () => {
     const s = snapshot();
-    Object.assign(t, { str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle, font: { ...t.defFont }, changed: false, deleted: false });
+    Object.assign(t, { str: o.str, x: o.x, y: o.y, fs: o.fs, angle: o.angle, font: { ...t.defFont }, changed: false, deleted: false, lh: null });
     pushHistory(s); refreshSel(); renderPanel();
   };
   $('#p-del').onclick = () => {
@@ -922,7 +1071,7 @@ $('#file-image').onchange = (e) => { if (e.target.files[0]) addImageFile(e.targe
 const zoom = async (f) => {
   S.scale = Math.min(4, Math.max(0.3, S.scale * f));
   const y = $('#viewer').scrollTop / $('#viewer').scrollHeight;
-  S.sel = null;
+  S.sel = null; S.multi = [];
   S.pages.forEach((P) => { if (P) P.ready = false; });
   await buildPages();
   $('#viewer').scrollTop = y * $('#viewer').scrollHeight;
@@ -937,11 +1086,12 @@ addEventListener('keydown', (e) => {
   else if (mod && e.key.toLowerCase() === 'y') { e.preventDefault(); redo(); }
   else if (mod && e.key.toLowerCase() === 's') { e.preventDefault(); if (S.pdf) save(); }
   else if (e.key === 'Escape' && S.mode) setMode(null);
+  else if (e.key === 'Escape' && S.multi.length) select(null);
   else if (e.key === 'Enter' && S.sel && !document.activeElement?.isContentEditable && !/INPUT|SELECT|TEXTAREA|BUTTON/.test(document.activeElement?.tagName || '') && getSel() && !isImg(getSel())) {
     e.preventDefault(); beginEdit(S.sel.pi, getSel(), S.sel.kind, null, S.textSel);
   }
-  else if ((e.key === 'Delete' || e.key === 'Backspace') && S.sel && !document.activeElement?.isContentEditable && !/INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName || '')) {
-    const b = $('#i-del') || $('#p-del'); if (b) { e.preventDefault(); b.click(); }
+  else if ((e.key === 'Delete' || e.key === 'Backspace') && (S.sel || S.multi.length) && !document.activeElement?.isContentEditable && !/INPUT|SELECT|TEXTAREA/.test(document.activeElement?.tagName || '')) {
+    const b = $('#i-del') || $('#p-del') || $('#m-del'); if (b) { e.preventDefault(); b.click(); }
   }
 });
 const viewer = $('#viewer');

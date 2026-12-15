@@ -1,0 +1,41 @@
+import { createRequire } from 'node:module';
+const { chromium } = createRequire(process.env.PW_ROOT + '/')('playwright');
+import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+const [sample, out] = process.argv.slice(2);
+const srv = spawn('npx', ['vite', 'preview', '--bypass-lock', '--port', '4179', '--strictPort'], { stdio: 'ignore' });
+await new Promise((r) => setTimeout(r, 5000));
+const b = await chromium.launch({ executablePath: process.env.PW_BIN || undefined });
+const p = await b.newPage({ viewport: { width: 1300, height: 800 } });
+p.on('pageerror', (e) => console.log('[pageerror]', e.message));
+await p.goto('http://localhost:4179/');
+await p.setInputFiles('#file-pdf', sample);
+await p.waitForSelector('.txt'); await p.waitForTimeout(1200);
+const items = () => p.evaluate(() => window.__S.pages[0].texts.filter((t) => !t.deleted).map((t) => t.str));
+console.log('awal', JSON.stringify(await items()));
+const pg = await p.locator('.page').boundingBox();
+const n = p.locator('.txt');
+const b0 = await n.nth(0).boundingBox(), b1 = await n.nth(1).boundingBox();
+// 1) kotak seleksi (marquee) di area kosong melingkupi 2 potongan baris pertama
+await p.mouse.move(pg.x + 5, b0.y - 8); await p.mouse.down();
+await p.mouse.move(b1.x + b1.width + 20, b0.y + b0.height + 8, { steps: 8 }); await p.mouse.up();
+await p.waitForTimeout(200);
+console.log('1 multi=', await p.evaluate(() => window.__S.multi.length), '| bar:', (await p.locator('.fbar').innerText()).replace(/\n/g, ' '));
+await p.screenshot({ path: out + '-1.png' });
+await p.locator('.fbar [data-act=merge]').click();
+console.log('1 setelah gabung', JSON.stringify(await items()));
+// 2) shift+klik dua baris paragraf -> gabung multi-baris
+const q = p.locator('.txt:not([style*="display: none"])');
+await p.locator('.txt', { hasText: 'Paragraf ini' }).click();
+await p.locator('.txt', { hasText: 'dua baris' }).click({ modifiers: ['Shift'] });
+console.log('2 multi=', await p.evaluate(() => window.__S.multi.length), '| panel:', (await p.locator('#panel h3').first().innerText()));
+await p.locator('#m-merge').click();
+console.log('2 setelah gabung', JSON.stringify(await items()), 'lh=', await p.evaluate(() => window.__S.pages[0].texts.find((t) => t.lh)?.lh));
+await p.screenshot({ path: out + '-2.png' });
+// 3) undo mengembalikan
+await p.keyboard.press('Control+z');
+console.log('3 undo', JSON.stringify(await items()));
+await p.keyboard.press('Control+Shift+z');
+const buf = await p.evaluate(async () => Array.from((await window.__save()).bytes));
+fs.writeFileSync(out + '-edited.pdf', Buffer.from(buf));
+await b.close(); srv.kill();
