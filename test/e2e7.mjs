@@ -1,0 +1,33 @@
+import { createRequire } from 'node:module';
+const { chromium } = createRequire(process.env.PW_ROOT + '/')('playwright');
+import { spawn } from 'node:child_process';
+const [s2, s1, out] = process.argv.slice(2);
+const srv = spawn('npx', ['vite', 'preview', '--bypass-lock', '--port', '4180', '--strictPort'], { stdio: 'ignore' });
+await new Promise((r) => setTimeout(r, 5000));
+const b = await chromium.launch({ executablePath: process.env.PW_BIN || undefined });
+const p = await b.newPage({ viewport: { width: 1300, height: 850 } });
+p.on('pageerror', (e) => console.log('[pageerror]', e.message));
+const rows = () => p.evaluate(() => (window.__S.report || []).map((r) => ({ s: r.str.slice(0, 24), lv: r.level, using: r.using, sim: r.sim, notes: r.notes.map((n) => n.lv + ':' + n.text), fixes: r.fixes.map((f) => f.label) })));
+// 1) font asli, edit biasa
+await p.goto('http://localhost:4180/');
+await p.setInputFiles('#file-pdf', s2);
+await p.waitForSelector('.txt'); await p.waitForTimeout(1500);
+await p.locator('.txt', { hasText: 'Ini paragraf' }).dblclick(); await p.keyboard.press('End'); await p.keyboard.type(' baru');
+await p.keyboard.press('Escape');
+await p.click('#btn-check'); await p.waitForTimeout(800);
+console.log('1', JSON.stringify(await rows(), null, 1));
+// 2) font diubah sengaja
+await p.setInputFiles('#file-pdf', s1);
+await p.waitForSelector('.txt'); await p.waitForTimeout(1200);
+await p.locator('.txt', { hasText: 'Halo dunia' }).dblclick(); await p.keyboard.press('End'); await p.keyboard.type('!'); await p.keyboard.press('Escape');
+await p.locator('.txt', { hasText: 'Halo dunia' }).click();
+await p.selectOption('#p-family', 'serif');
+await p.fill('#p-size', '16'); await p.press('#p-size', 'Tab');
+await p.click('#p-bold');
+await p.click('#btn-check'); await p.waitForTimeout(800);
+console.log('2', JSON.stringify(await rows(), null, 1));
+await p.screenshot({ path: out + '-2.png' });
+await p.click('#r-all'); await p.waitForTimeout(800);
+console.log('2 setelah perbaikan', JSON.stringify(await rows(), null, 1));
+await p.screenshot({ path: out + '-3.png' });
+await b.close(); srv.kill();
